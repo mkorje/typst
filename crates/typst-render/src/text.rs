@@ -5,12 +5,14 @@ use read_fonts::model::glyph::outline::{DrawMemory, DrawOptions, PathSink};
 use read_fonts::types::GlyphId;
 use tiny_skia as sk;
 use typst_library::layout::{Abs, Axes, Point, Size};
-use typst_library::text::color::{glyph_frame, should_outline};
+use typst_library::text::color::{
+    GlyphFrameItem, context_color, glyph_frame, should_outline,
+};
 use typst_library::text::{FontInstance, TextItem};
 use typst_library::visualize::{FixedStroke, Paint};
 
 use crate::paint::{self, GradientSampler, PaintSampler, TilingSampler};
-use crate::{State, shape};
+use crate::{State, colr, image, shape};
 
 /// Render a text run into the canvas.
 pub fn render_text(canvas: &mut sk::Pixmap, state: State, text: &TextItem) {
@@ -31,8 +33,34 @@ pub fn render_text(canvas: &mut sk::Pixmap, state: State, text: &TextItem) {
                 .pre_translate(Point::new(x_offset, -y_offset))
                 .pre_scale(Axes::new(text_scale, text_scale));
 
-            if let Some(frame) = glyph_frame(&text.font, glyph.id) {
-                crate::render_frame(canvas, state, &frame.into());
+            let color = context_color(&text.fill);
+            if let Some(frame) = glyph_frame(&text.font, glyph.id, color.clone()) {
+                match &frame.item {
+                    GlyphFrameItem::Tofu(pos, shape) => {
+                        shape::render_shape(canvas, state.pre_translate(*pos), shape);
+                    }
+                    GlyphFrameItem::Image(pos, image, size) => {
+                        image::render_image(
+                            canvas,
+                            state.pre_translate(*pos),
+                            image,
+                            *size,
+                        );
+                    }
+                    GlyphFrameItem::Colr(pos, size, recording, foreground) => {
+                        colr::render_colr_glyph(
+                            canvas,
+                            state,
+                            &text.font,
+                            glyph.id,
+                            &color,
+                            *pos,
+                            *size,
+                            recording,
+                            *foreground,
+                        );
+                    }
+                }
             }
         }
 
@@ -245,7 +273,7 @@ fn write_bitmap<S: PaintSampler>(
 }
 
 /// Allows to build tiny-skia paths from glyph outlines.
-struct WrappedPathBuilder(sk::PathBuilder);
+pub(crate) struct WrappedPathBuilder(pub(crate) sk::PathBuilder);
 
 impl PathSink for WrappedPathBuilder {
     fn move_to(&mut self, x: f32, y: f32) {

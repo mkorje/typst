@@ -13,6 +13,7 @@ keywords = { workspace = true }
 readme = { workspace = true }
 
 [dependencies]
+libm = { workspace = true }
 typst-assets = { workspace = true }
 typst-layout = { workspace = true }
 typst-library = { workspace = true }

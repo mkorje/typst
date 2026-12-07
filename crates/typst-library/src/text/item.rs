@@ -54,9 +54,7 @@ impl TextItem {
                 Point::new(glyph.x_advance.at(self.size), glyph.y_advance.at(self.size));
             let offset =
                 Point::new(glyph.x_offset.at(self.size), glyph.y_offset.at(self.size));
-            if let Some(extents) =
-                self.font.read().glyph_metrics().extents_exact(glyph.id)
-            {
+            if let Some(extents) = self.font.glyph_extents(glyph.id) {
                 let pos = cursor + offset;
                 let a = pos
                     + Point::new(

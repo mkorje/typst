@@ -415,7 +415,7 @@ fn decide(glyph: &GlyphFragment, stretch: &Stretch) -> Action {
         // Combining marks (e.g. accent glyphs) typically have zero advance in
         // `hmtx`, so the advance above is no good. We explicitly compute the
         // bounding box, just in case.
-        if let Some(extents) = font.read().glyph_metrics().extents_exact(id) {
+        if let Some(extents) = font.glyph_extents(id) {
             let extents =
                 Axes::new(font.to_em(extents.width), font.to_em(extents.height));
             advance.set_max(extents.get(axis).at(glyph.item.size));
@@ -468,7 +468,7 @@ fn resolve_stretch(
 }
 
 fn ascent_descent(font: &FontInstance, id: GlyphId) -> Option<(Em, Em)> {
-    let extents = font.read().glyph_metrics().extents_exact(id)?;
+    let extents = font.glyph_extents(id)?;
     Some((font.to_em(extents.y_bearing), -font.to_em(extents.y_bearing - extents.height)))
 }
 

@@ -60,6 +60,7 @@ disallowed-methods = [
 doc-valid-idents = [
     "AcroForm", # <https://en.wikipedia.org/wiki/PDF#Forms>
     "BiDi", # <https://en.wikipedia.org/wiki/Bidirectional_text#Bidirectional_script_support>
+    "HarfBuzz", # <https://harfbuzz.github.io/>
     "LastResort", # <https://en.wikipedia.org/wiki/Fallback_font#Unicode_Last_Resort_font>
     "LCh", # <https://en.wikipedia.org/wiki/HCL_color_space>
     "MathML", # Ok you should probably know this one.

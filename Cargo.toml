@@ -210,3 +210,7 @@ unnecessary_self_imports = "warn"
 unnecessary_semicolon = "warn"
 unnested_or_patterns = "warn"
 unseparated_literal_suffix = "warn"
+
+[patch.crates-io]
+read-fonts = { path = "../fontations/read-fonts" }
+font-types = { path = "../fontations/font-types" }

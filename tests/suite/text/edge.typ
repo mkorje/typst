@@ -45,3 +45,10 @@
 #let try(font, body) = box(stroke: 1pt, text(font: font, body))
 #try("Noto Color Emoji CBDT Subset", "✅")
 #try("Noto Color Emoji", "😇")
+
+--- text-edge-bounds-svg-glyphs paged ---
+// SVG glyphs are measured by their artwork, not their fallback outline.
+#set text(top-edge: "bounds", bottom-edge: "bounds")
+#let try(body) = box(stroke: 1pt, text(font: "Twitter Color Emoji", body))
+#set text(size: 20pt)
+#try("😇") #try("🔑") #try("🌍")

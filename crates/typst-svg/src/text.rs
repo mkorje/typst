@@ -1,10 +1,11 @@
 use ecow::EcoString;
+use read_fonts::model::glyph::GlyphSource;
 use read_fonts::model::glyph::outline::{DrawMemory, DrawOptions};
 use read_fonts::types::GlyphId;
 use typst_library::layout::{Abs, Ratio, Size, Transform};
 use typst_library::text::TextItem;
 use typst_library::text::color::{
-    GlyphFrame, GlyphFrameItem, glyph_frame, should_outline,
+    GlyphFrame, GlyphFrameItem, context_color, frame_source, glyph_frame, should_outline,
 };
 use typst_library::visualize::{FillRule, Paint, RelativeTo};
 
@@ -87,9 +88,15 @@ impl SVGRenderer<'_> {
             // Image glyphs apply a `scale` at use site, since colr, svg-, and
             // bitmap glyph images are usually quite large, and having one glyph
             // per text size is a bit of a waste.
-            let key = (&text.font, glyph_id);
+            // Color and SVG glyphs depend on the text color.
+            let color = context_color(&text.fill);
+            let uses_color = matches!(
+                frame_source(&text.font, glyph_id),
+                Some(GlyphSource::Colr | GlyphSource::Svg)
+            );
+            let key = (&text.font, glyph_id, uses_color.then_some(&color));
             let (id, frame) = self.glyphs.insert_with_val(key, || {
-                let frame = glyph_frame(&text.font, glyph_id)?;
+                let frame = glyph_frame(&text.font, glyph_id, color.clone())?;
                 Some(RenderedGlyph::Frame(frame))
             });
 
@@ -134,8 +141,7 @@ impl SVGRenderer<'_> {
         // strokes and fills with gradients and tilings.
         let state = state.pre_concat(Transform::translate(x_offset, y_offset));
 
-        let Some(glyph_size) = text.font.read().glyph_metrics().extents_exact(glyph_id)
-        else {
+        let Some(glyph_size) = text.font.glyph_extents(glyph_id) else {
             // This shouldn't happen, because the glyph has been successfully
             // outlined to create the path.
             return;
@@ -211,6 +217,16 @@ impl SVGRenderer<'_> {
                         }
                         GlyphFrameItem::Image(_, image, size) => {
                             self.render_image(&mut symbol, &state, image, size);
+                        }
+                        GlyphFrameItem::Colr(pos, size, recording, foreground) => {
+                            if let Some(image) = crate::colr::colr_image(
+                                recording,
+                                *foreground,
+                                *pos,
+                                *size,
+                            ) {
+                                self.render_image(&mut symbol, &state, &image, size);
+                            }
                         }
                     }
                 }

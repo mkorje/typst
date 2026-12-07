@@ -815,8 +815,6 @@ dependencies = [
 [[package]]
 name = "font-types"
 version = "0.12.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d"
 dependencies = [
  "bytemuck",
 ]
@@ -2407,8 +2405,6 @@ dependencies = [
 [[package]]
 name = "read-fonts"
 version = "0.47.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
 dependencies = [
  "bytemuck",
  "foldhash",
@@ -3579,7 +3575,6 @@ dependencies = [
  "usvg",
  "utf8_iter",
  "wasmi",
- "xmlwriter",
 ]
 
 [[package]]
@@ -3672,6 +3667,7 @@ dependencies = [
  "image",
  "indexmap",
  "itoa",
+ "libm",
  "read-fonts 0.47.0",
  "rustc-hash",
  "ryu",

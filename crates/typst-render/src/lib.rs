@@ -1,5 +1,6 @@
 //! Rendering of Typst documents into raster images.
 
+mod colr;
 mod format;
 mod image;
 mod paint;

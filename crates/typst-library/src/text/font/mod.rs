@@ -211,6 +211,15 @@ impl FontInstance {
         self.to_em(self.0.instance.glyph_metrics().v_advance_exact(glyph))
     }
 
+    /// Measures the ink of a glyph in font units, from the representation it
+    /// is drawn from: its color glyph, SVG glyph, bitmap or outline.
+    pub fn glyph_extents(
+        &self,
+        glyph: GlyphId,
+    ) -> Option<read_fonts::model::metrics::GlyphExtents<F48Dot16>> {
+        crate::text::color::glyph_extents(self, glyph)
+    }
+
     /// A reference to the font at the given instance.
     pub fn read(&self) -> &read_fonts::model::Font {
         &self.0.instance
@@ -228,7 +237,7 @@ impl FontInstance {
 
         let cell = OnceCell::new();
         let extents = |gid, f: fn(GlyphExtents<F48Dot16>) -> F48Dot16| {
-            cell.get_or_init(|| self.read().glyph_metrics().extents_exact(gid))
+            cell.get_or_init(|| self.glyph_extents(gid))
                 .map(|extents| self.to_em(f(extents)).at(font_size))
                 .unwrap_or_default()
         };
