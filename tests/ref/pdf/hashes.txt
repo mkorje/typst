@@ -266,6 +266,9 @@ fcac8d00080f4153fedd8fdf32b115ef flow-heading-no-orphan-with-footnote
 45e70d7270b37c72ed18e66cbb65346f flow-heading-orphan-forced-with-footnote
 a5e12212082ae6695b84dcf1b380d691 flow-par-no-orphan-and-widow-lines
 d33240bbb9bcafadc35618780870f011 flow-spill-block-width-consistent
+62e1a78382d5397fb40db48741c92dc8 flow-spill-fallback-actual-regions
+f4c26d616ffb4936b7a911feb3e1ca48 flow-spill-restart-cap-nested
+711330e124a437198b26c3e6c1193130 flow-spill-restart-footnote
 6ae15c8e2451f81077be264aef1ca050 flow-spill-restart-table
 c3af14f76729606f9f275e88afb0839e flow-spill-restart-widow
 219522a37089904f386da070434c4bd9 flow-spill-skip-full-region
@@ -274,12 +277,14 @@ edecb8bc8f4a9edacf34fbe986fc64f7 fold-vec-order-meta
 0afc813b427d9aad3ec0b36f37de27db fold-vec-order-text-decos
 2c45da7071803411c23055197111e5ec fold-vec-order-text-features
 40616380f169d93d04ec6c7b0db57614 footnote-basic
-f4b649dcec67124c509511f78de2180b footnote-block-at-end
+283c58fda05015f167169f5506969761 footnote-block-at-end
 b321335454086760cd926e9ba8a1dc04 footnote-block-fr
 ab4f53ebbbca17d1dccb0916ea2cd5b3 footnote-break-across-pages
 b98488205765126c45a1aed9f4d16a0e footnote-break-across-pages-block
 d8ca6c26a937db112184139014c291d2 footnote-break-across-pages-float
 53b612da071872c6c50f71c6b6674d02 footnote-break-across-pages-nested
+529b80e9febb3846f13791cbb1cbad4a footnote-break-block-before-reference
+d551bfb1584d5a4882e5bc6d62bfde6f footnote-break-block-keeps-earlier-references
 84d915ba21a970614518d308618ef08b footnote-duplicate
 3df6c5e720ab6ef45f3b640f4e53d24a footnote-entry
 2dd03d3c45745b87df19b476500d7c2f footnote-entry-continued-below-separator
@@ -728,7 +733,7 @@ b76a27f4f16d3b9ded63b35235120b94 issue-1216-clamp-panic
 694a2ef046613654e144f1b5da5dda52 issue-1373-bidi-tofus
 b1b0c19c9841edc1ef154d05911a7a08 issue-1388-table-row-missing
 a58a78b84d0a0ff357a0b5c9605df732 issue-1398-line-align
-17a43c9cd68422e8faad01e9ec50f24b issue-1433-footnote-in-list
+9188e26cd451615faca96101103ec782 issue-1433-footnote-in-list
 ad0edd9a1529a8e49b62e85802092080 issue-1445-widow-orphan-unnecessary-skip
 f670dc6dc9b8d60cc611eee1b341bb64 issue-1540-smartquotes-across-newlines
 a379298256ec3261c4e0b586be8496e2 issue-1597-cite-footnote
@@ -842,6 +847,10 @@ c9e2820041b1629423e51534daf24780 issue-529-list-center-alignment
 431963e5ea94dc447124890595ecda80 issue-5296-block-sticky-in-block-at-top
 098fd4d0ab7adc8e5ea728e2dd55ecf5 issue-5296-block-sticky-spaced-from-top-of-page
 23436c53d6bf8bad3798b2c8d28d89ce issue-5296-block-sticky-weakly-spaced-from-top-of-page
+2913b062c60295816a725fb5b47705bd issue-5314-footnote-long-entry
+9f37c00afd65e7f80491f8346d58cb65 issue-5314-footnote-orphan-prevention
+329cbc747fe7eee84235545e3e98e32a issue-5314-footnote-sticky-headings
+ae75fe7c49b5094512aa31db132bf8fe issue-5314-footnote-table-cell
 0a2026324ce5ec26317b847d87e2f46b issue-5354-footnote-empty-frame-infinite-loop
 618b803692e61768e69cc7deb67ef728 issue-5359-column-override-stays-inside-footer
 80546b4925c09bc94a56993e4d058fb1 issue-5359-column-override-stays-inside-header

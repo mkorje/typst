@@ -298,9 +298,8 @@ B #footnote[b]
 
 --- issue-1433-footnote-in-list paged ---
 // Test that footnotes in lists do not produce extraneous page breaks. The list
-// layout itself does not currently react to the footnotes layout, weakening the
-// "footnote and its entry are on the same page" invariant somewhat, but at
-// least there shouldn't be extra page breaks.
+// breaks before the item whose entry doesn't fit, so that the item moves on
+// with its entry.
 #set page(height: 100pt)
 #block(height: 50pt, width: 100%, fill: aqua)
 
@@ -398,6 +397,77 @@ C
 #set footnote.entry(clearance: 6pt, gap: 2pt)
 #set text(size: 8pt)
 A#footnote[#for i in range(1, 30) [Line #i.\ ]]
+
+--- issue-5314-footnote-orphan-prevention paged ---
+// The footnote's entry takes the space that orphan prevention needs, so its
+// line moves to the next page. The entry must move with it.
+#set page(width: 10cm, height: 5.3cm, margin: 0.8cm)
+#set text(11pt)
+
+Foots
+
+Foots
+
+Foots
+
+Foot #footnote[foot] \ foot
+
+--- issue-5314-footnote-sticky-headings paged ---
+// Sticky headings with footnotes move to the next page with what follows
+// them. Their entries must move, too.
+#set page(width: 10cm, height: 6.3cm, margin: 0.8cm)
+
+#box(height: 0cm)[a]
+
+= a #footnote[abc]
+
+= b #footnote[dominoes]
+
+Foot #footnote[foot] \ foot
+
+--- issue-5314-footnote-table-cell paged ---
+// The footnote is in the first row of a table that moves to the next page.
+#set page(height: 200pt, width: 150pt)
+#lorem(24)
+#table(columns: 1, [Line one#footnote[Note.] \ b \ c \ d \ e], [x])
+
+--- issue-5314-footnote-long-entry paged ---
+// A long entry starts on the page of its reference, below the lines that
+// orphan prevention keeps together with it.
+#set page(width: 120pt, height: 120pt, margin: 8pt)
+#set text(size: 8pt)
+#lorem(5)
+#footnote(lorem(60))
+#lorem(30)
+
+--- footnote-break-block-before-reference paged ---
+// The reference is in the part of a breakable block on the second page, but
+// its entry doesn't fit below it. The block breaks before the reference's line
+// instead of deferring the entry.
+#set page(width: 120pt, height: 100pt, margin: 10pt)
+#set footnote.entry(clearance: 4pt, gap: 2pt)
+#block(breakable: true, stroke: red, width: 100%)[
+  #for i in range(11) [Line #i \ ]
+  Note #footnote[The entry.] \
+  After \
+  End
+]
+
+--- footnote-break-block-keeps-earlier-references paged ---
+// The second entry doesn't fit below its reference. Breaking the block before
+// the reference's line would leave an orphan, so that the line with the first
+// reference would move on, too, away from its entry. So the block doesn't
+// break early, and the second entry comes after its reference.
+#set page(width: 120pt, height: 100pt, margin: 10pt)
+#set footnote.entry(clearance: 4pt, gap: 2pt)
+#block(breakable: true, stroke: red, width: 100%)[
+  #for i in range(8) [Line #i \ ]
+
+  A #footnote[a] \
+  B #footnote[b \ b \ b] \
+  C \
+  D
+]
 
 --- footnote-entry-outside-show-everything paged ---
 // Footnote entries are laid out with the styles of the page, which don't

@@ -1,14 +1,16 @@
 use ecow::EcoVec;
 use typst_library::diag::{SourceDiagnostic, SourceResult};
-use typst_library::introspection::Tag;
+use typst_library::introspection::{Location, Tag};
 use typst_library::layout::{
     Abs, Axes, FixedAlignment, Fr, Frame, FrameItem, PlacementScope, Point, Region,
     Regions, Rel, Size,
 };
 use typst_utils::Numeric;
 
-use super::compose::{Composer, InsertionStop, Migration, RelayoutStop};
-use super::{Child, LineChild, MultiChild, MultiSpill, PlacedChild, SingleChild, Work};
+use super::compose::{Composer, InsertionStop, Migration, Origin, RelayoutStop};
+use super::{
+    BlockStep, Child, LineChild, MultiChild, MultiSpill, PlacedChild, SingleChild, Work,
+};
 
 /// A control flow event during distribution.
 enum Stop {
@@ -371,7 +373,7 @@ impl<'a> Distributor<'a, '_, '_, '_> {
             return Err(Stop::Finish(Finish::Soft));
         }
 
-        self.frame(line.frame.clone(), line.align, false, false)
+        self.frame(line.frame.clone(), line.align, false, Origin::Atomic, line.need)
     }
 
     /// Processes an unbreakable block.
@@ -389,7 +391,7 @@ impl<'a> Distributor<'a, '_, '_, '_> {
                 &self.regions,
                 &frame,
                 Abs::zero(),
-                false,
+                Origin::Atomic,
                 Migration::ALLOW,
             )?;
             self.flush_tags();
@@ -403,7 +405,8 @@ impl<'a> Distributor<'a, '_, '_, '_> {
             return Err(Stop::Finish(Finish::Soft));
         }
 
-        self.frame(frame, single.align, single.sticky, false)
+        let need = frame.height();
+        self.frame(frame, single.align, single.sticky, Origin::Atomic, need)
     }
 
     /// Processes a breakable block.
@@ -423,7 +426,7 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         }
 
         // Lay out the block.
-        let step = multi.layout(self.composer.engine, self.composer.cx, pod, None)?;
+        let (step, cuts) = self.breakable(multi, index, pod, None)?;
         if step.frame.is_empty() && step.orphan && self.regions.may_progress() {
             // If the first frame is empty, but there are non-empty frames in
             // the spill, the whole child should be put in the next region to
@@ -431,12 +434,14 @@ impl<'a> Distributor<'a, '_, '_, '_> {
             return Err(Stop::Finish(Finish::Soft));
         }
 
-        self.frame(step.frame, multi.align, multi.sticky, true)?;
+        let need = step.frame.height();
+        let origin = Origin::Breakable(index);
+        self.frame(step.frame, multi.align, multi.sticky, origin, need)?;
 
         // If the block didn't fully fit into the current region, save it into
         // the `spill` and finish the region.
         if let Some(state) = step.next {
-            self.composer.work.spill = Some(MultiSpill { index, state });
+            self.composer.work.spill = Some(MultiSpill { index, state, cuts });
             self.composer.work.advance();
             return Err(Stop::Finish(Finish::Soft));
         }
@@ -465,12 +470,7 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         let Child::Multi(multi) = &self.composer.cx.children[index] else {
             unreachable!("child is not a breakable block");
         };
-        let step = multi.layout(
-            self.composer.engine,
-            self.composer.cx,
-            pod,
-            Some(&spill.state),
-        )?;
+        let (step, cuts) = self.breakable(multi, index, pod, Some(&spill))?;
 
         // If nothing of the block ends up in this region, it moves on as a
         // whole, without leaving its decoration behind.
@@ -479,26 +479,83 @@ impl<'a> Distributor<'a, '_, '_, '_> {
             return Err(Stop::Finish(Finish::Soft));
         }
 
-        self.frame(step.frame, multi.align, false, true)?;
+        let need = step.frame.height();
+        self.frame(step.frame, multi.align, false, Origin::Breakable(index), need)?;
         self.last = None;
 
         // If there's still more, save it into the `spill` and finish the
         // region.
         if let Some(state) = step.next {
-            self.composer.work.spill = Some(MultiSpill { index, state });
+            self.composer.work.spill = Some(MultiSpill { index, state, cuts });
             return Err(Stop::Finish(Finish::Soft));
         }
 
         Ok(())
     }
 
-    /// Processes an in-flow frame, generated from a line or block.
+    /// Lays out a breakable block into the region, continuing its `spill`, if
+    /// any. Also returns the [cuts](MultiSpill::cuts) of what remains of it.
+    fn breakable(
+        &mut self,
+        multi: &MultiChild,
+        index: usize,
+        pod: Regions,
+        spill: Option<&MultiSpill>,
+    ) -> SourceResult<(BlockStep, EcoVec<Location>)> {
+        let cx = self.composer.cx;
+        let state = spill.map(|spill| &spill.state);
+        let mut cuts = spill.map(|spill| spill.cuts.clone()).unwrap_or_default();
+        let mut shorter = pod;
+
+        if let Some(cut) = self.composer.cut_of(index) {
+            // The block should break before a footnote reference. It does so
+            // unless that loses the references before it, or nothing of the
+            // block would then be left in the region, although moving on
+            // doesn't help.
+            shorter.size.y.set_min(cut.height);
+
+            // The block finds more space in the next region than it now has
+            // here, so it may move on as a whole. If this is a whole region
+            // already, that can happen over and over. So if it already broke
+            // before the reference in one, the next region is said to be no
+            // larger, which makes it place something.
+            let whole = !self.regions.may_progress();
+            if whole && cuts.contains(&cut.note) {
+                shorter.backlog = &[];
+                shorter.last = shorter.last.map(|_| shorter.size.y);
+            }
+
+            let (step, sink) = self
+                .composer
+                .engine
+                .isolate(|engine| multi.layout(engine, cx, shorter, state));
+            let step = step?;
+            if cut.keeps(&step.frame) && (!whole || !step.empty) {
+                self.composer.engine.commit(sink);
+                if whole {
+                    cuts.push(cut.note);
+                }
+                return Ok((step, cuts));
+            }
+        }
+
+        let step = multi.layout(self.composer.engine, cx, pod, state)?;
+        Ok((step, cuts))
+    }
+
+    /// Processes an in-flow frame, generated from a line or block. The
+    /// `origin` determines what happens to the frame if a footnote entry
+    /// doesn't fit with its reference in it. The `need` is the space that the
+    /// frame needs in the region together with what must stay with it (for
+    /// lines, see [`LineChild::need`]), which its footnote entries leave free
+    /// unless the frame is breakable.
     fn frame(
         &mut self,
         frame: Frame,
         align: Axes<FixedAlignment>,
         sticky: bool,
-        breakable: bool,
+        origin: Origin,
+        need: Abs,
     ) -> Result<(), Stop> {
         // If the frame is sticky and we haven't remembered a preceding sticky
         // element, make a checkpoint which we can restore should we end on
@@ -530,13 +587,8 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         // preceding sticky blocks attached to it need to migrate to the next
         // region together. Resetting the sticky state first would then strand
         // those sticky blocks in this region.
-        self.composer.footnotes(
-            &self.regions,
-            &frame,
-            frame.height(),
-            breakable,
-            Migration::ALLOW,
-        )?;
+        self.composer
+            .footnotes(&self.regions, &frame, need, origin, Migration::ALLOW)?;
 
         if !sticky && !frame.is_empty() {
             // If the frame isn't sticky, we can forget a previous snapshot. We
@@ -585,7 +637,7 @@ impl<'a> Distributor<'a, '_, '_, '_> {
                 &self.regions,
                 &frame,
                 Abs::zero(),
-                true,
+                Origin::Placed,
                 Migration::ALLOW,
             )?;
             self.flush_tags();

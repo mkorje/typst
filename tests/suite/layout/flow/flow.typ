@@ -92,6 +92,17 @@ Hi
 #place(auto, float: true, rect(width: 100%, height: 150pt, fill: aqua))
 #block(breakable: true, stroke: red)[AAA.\ BBB.\ CCC.\ DDD.]
 
+--- flow-spill-restart-footnote paged pdftags ---
+// Like above, but the line whose placement depends on the next page's space
+// has a footnote. Gluing frames from inconsistent layouts would unbalance the
+// PDF tags.
+#set page(width: 200pt, height: 200pt, margin: 10pt)
+#set text(size: 10pt)
+#set footnote.entry(clearance: 4pt, gap: 2pt)
+#for i in range(10) [Filler #i.\ ]
+#place(auto, float: true, rect(width: 100%, height: 138pt, fill: aqua))
+#block(breakable: true, stroke: red)[AAA.\ BBB.\ CCC.#footnote[Note.]\ DDD.]
+
 --- flow-spill-restart-table paged ---
 // The same inside of a table cell. A table always draws its cells, so here, an
 // empty part is left behind.
@@ -128,3 +139,45 @@ Hello
   #for i in range(4) [#box(width: 150pt, height: 10pt, fill: gray)\ ]
   #box(width: 20pt, height: 10pt, fill: red)
 ]
+
+--- flow-spill-fallback-actual-regions paged pdftags ---
+// Footnotes make the space on one page alternate between two layouts. The block
+// must continue with the actual space of the next page instead of the one that
+// was predicted. Otherwise, its last line would overlap the footnotes there.
+#set page(width: 200pt, height: 120pt, margin: 8pt)
+#set text(size: 10pt)
+#set footnote.entry(clearance: 6pt, gap: 1pt)
+#let bar(height) = box(width: 60%, height: height, fill: luma(200))
+#block(breakable: true, stroke: red)[A\ B#footnote[#bar(12pt)]\ C\ D\ E\ F#footnote[#bar(32pt)]\ G\ H
+I#footnote[#bar(10pt)]\ J\ K\ L#footnote[#bar(14pt)]\ M\ N#footnote[#bar(10pt)]\ O]
+P\ Q\ R\ S\
+T\ U\
+#block(breakable: true, stroke: red)[V\ W#footnote[#bar(10pt)]\ X#footnote[#bar(10pt)#footnote[N] #bar(22pt)]
+
+Y\ Z\ AA\ AB
+
+AC\ AD#footnote[#lorem(34)]\ AE#footnote[#bar(14pt)\ #bar(14pt)\ #bar(14pt)\ #bar(14pt)]
+
+AF#footnote[#bar(18pt)]\ AG]
+#block(breakable: true, stroke: red)[AH
+AI]
+
+--- flow-spill-restart-cap-nested paged pdftags large ---
+// Nested breakable blocks whose footnotes make the space on page 7 alternate
+// between two heights, depending on where the innermost block breaks. Every
+// line must appear exactly once, with its footnote entry on the same page or
+// after it. (`main` drops `P2.1.0`, since it glues together frames of layouts
+// with different breaks, and puts the entry of `P2.1.2` on the page before the
+// line.)
+#set page(width: 160pt, height: 200pt, margin: 8pt)
+#set text(size: 10pt)
+#set footnote.entry(clearance: 2pt, gap: 2pt)
+#let e(n) = ("e " * n).trim()
+\ \ 
+#place(auto, float: true, rect(width: 100%, height: 67pt, fill: aqua))
+#block(breakable: true, stroke: blue, inset: 2pt)[\ P0.0.1z#footnote[E0.0.1 #e(1)] #block(breakable: true, stroke: red, inset: 4pt)[P0.1.0z#footnote[E0.1.0 #e(19)]\ P0.1.1z#footnote[E0.1.1 #e(19)]\ P0.1.2z#footnote[E0.1.2 #e(43)]\ P0.1.3z#footnote[E0.1.3 #e(1)]\ P0.1.4z#footnote[E0.1.4 #e(19)]\ P0.1.5z#footnote[E0.1.5 #e(19)]\ \ \ P0.1.8z#footnote[E0.1.8 #e(43)]\ \ \ P0.1.11z#footnote[E0.1.11 #e(43)]]]
+\ F1.1.
+#block(breakable: true, stroke: blue, inset: 0pt)[\ P1.0.1z#footnote[E1.0.1 #e(19)]\ P1.0.2z#footnote[E1.0.2 #e(19)] #block(breakable: true, stroke: red, inset: 0pt)[\ \ P1.1.2z#footnote[E1.1.2 #e(43)]\ P1.1.3z#footnote[E1.1.3 #e(19)]\ \ \ \ P1.1.7] P1.50.0z#footnote[E1.50.0 #e(42)]\ P1.50.1z#footnote[E1.50.1 #e(1)]]
+\ \ \ \ \ \ \ \ \ F2.9.
+#place(auto, float: true, rect(width: 100%, height: 103pt, fill: aqua))
+#block(breakable: true, stroke: red, inset: 2pt)[P2.0.0z#footnote[E2.0.0 #e(43)] #block(breakable: true, stroke: green, inset: 2pt)[P2.1.0z#footnote[E2.1.0 #e(43)]\ P2.1.1\ P2.1.2z#footnote[E2.1.2 #e(19)]\ \ \ \  #block(breakable: true, stroke: blue, inset: 0pt)[\ \ \ \ \ \ \ ]] \ ]

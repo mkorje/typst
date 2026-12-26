@@ -37,6 +37,9 @@ cfbea2d7ed48bff043919987ff2a4130 figure-tags-listing
 d65611992ec78a361ab4c599e4a6e67b figure-tags-only-marked-content-with-alt
 d30d960cd017a77c60260a7386df8266 figure-tags-with-alt-flatten-content-basic
 2d61068c740eb8973b5220df81ac7c9f figure-tags-with-alt-flatten-content-complex
+36e5d75e36955c12d3b46db3d3681944 flow-spill-fallback-actual-regions
+156028ae9de3caa61f61630135df0a75 flow-spill-restart-cap-nested
+2ee8208b384c18a5c5244d41743d7efd flow-spill-restart-footnote
 391168aecaeb8a71614762b111a4a4ae footnote-tags-basic
 42e50074b03bacfff6b4b3fc33f95c56 footnote-tags-different-lang
 ddedb364445863b5ea2190f440daeab7 footnote-tags-ref-to-other-footnote

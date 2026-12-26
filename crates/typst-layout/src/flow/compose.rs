@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::num::NonZeroUsize;
 
 use ecow::EcoVec;
+use rustc_hash::FxHashSet;
 use typst_library::diag::{SourceDiagnostic, SourceResult};
 use typst_library::engine::Engine;
 use typst_library::foundations::{Content, NativeElement, Packed, Resolve, Smart};
@@ -138,6 +139,52 @@ impl<M> Migration<M> {
     }
 }
 
+/// Where a frame comes from, which determines what happens if the entry of a
+/// footnote referenced in it doesn't fit.
+#[derive(Copy, Clone)]
+pub(super) enum Origin {
+    /// An atomic frame, like a line. It migrates as a whole.
+    Atomic,
+    /// The breakable child with the given index. It breaks before the
+    /// reference (see [`Cut`]).
+    Breakable(usize),
+    /// An absolutely placed child. It stays, and the entry follows it.
+    Placed,
+}
+
+/// A request that a breakable child break before a footnote reference, so that
+/// the reference moves on with its entry.
+///
+/// The break isn't taken if the child then doesn't keep the references before
+/// this one, or if nothing of it would be left in a region although moving on
+/// doesn't help.
+#[derive(Clone)]
+pub(super) struct Cut {
+    /// The index of the child.
+    child: usize,
+    /// The footnote.
+    pub note: Location,
+    /// The height to lay out the child with, so that the reference's line
+    /// doesn't fit, but the one before does.
+    pub height: Abs,
+    /// The footnotes referenced before this one in the child's frame. They must
+    /// stay in it, since their entries may already be in the column.
+    keep: Vec<Location>,
+}
+
+impl Cut {
+    /// Whether the child's `frame` keeps the references that must stay in it.
+    pub fn keeps(&self, frame: &Frame) -> bool {
+        if self.keep.is_empty() {
+            return true;
+        }
+        let found = find_in_frame::<FootnoteElem>(frame);
+        self.keep
+            .iter()
+            .all(|loc| found.iter().any(|(_, note)| note.location() == Some(*loc)))
+    }
+}
+
 /// Composes the contents of a single page/region. A region can have multiple
 /// columns/subregions.
 ///
@@ -168,6 +215,8 @@ pub(super) fn compose(
         work,
         footnote_spill: None,
         footnote_queue: vec![],
+        evicted: vec![],
+        cuts: vec![],
     }
     .page(locator, regions)
 }
@@ -195,6 +244,11 @@ pub struct Composer<'a, 'x, 'y> {
     // better way.
     footnote_spill: Option<FootnoteSpill>,
     footnote_queue: Vec<Packed<FootnoteElem>>,
+    // Footnotes whose entries can't be in the current column, since their
+    // references aren't, and breaks before references requested in it. They
+    // also survive relayout.
+    evicted: Vec<Location>,
+    cuts: Vec<Cut>,
 }
 
 impl Composer<'_, '_, '_> {
@@ -356,8 +410,22 @@ impl Composer<'_, '_, '_> {
 
         // This loop can restart column layout when requested to do so by a
         // `RelayoutStop::Relayout(PlacementScope::Column)`. This happens when a
-        // column-scoped float or footnote is added.
+        // column-scoped float or footnote is added, or when a breakable child
+        // should break before a footnote reference (see `Cut`).
+        //
+        // It also restarts from scratch if a footnote's entry was laid out into
+        // the column, but its reference then ended up in a later one. The
+        // footnote is then evicted from the column: When its reference comes
+        // up again, it moves on with its entry if possible, and otherwise, the
+        // entry is queued. This way, an entry never comes before its reference.
+        self.evicted.clear();
+        self.cuts.clear();
         let checkpoint = self.work.clone();
+        let insertions = (
+            self.column_insertions.clone(),
+            self.footnote_spill.clone(),
+            self.footnote_queue.clone(),
+        );
         let (inner, used_height) = loop {
             // Shrink the available space by the space used by column
             // insertions.
@@ -373,7 +441,14 @@ impl Composer<'_, '_, '_> {
             };
 
             match self.column_contents(pod, balancing_target) {
-                Ok((frame, used_height)) => break (frame, used_height + float_height),
+                Ok((frame, used_height)) => {
+                    if !self.evict_footnotes(&checkpoint, &frame) {
+                        break (frame, used_height + float_height);
+                    }
+                    *self.work = checkpoint.clone();
+                    (self.column_insertions, self.footnote_spill, self.footnote_queue) =
+                        insertions.clone();
+                }
                 Err(RelayoutStop::Relayout(PlacementScope::Column)) => {
                     *self.work = checkpoint.clone();
                 }
@@ -422,6 +497,41 @@ impl Composer<'_, '_, '_> {
         Ok((output, used_height, column_separator_height))
     }
 
+    /// Evicts footnotes from the current column whose entries were laid out
+    /// into it, but whose references are neither in its in-flow content
+    /// (`inner`) or insertions nor in an earlier column. Returns whether there
+    /// are any.
+    fn evict_footnotes(&mut self, checkpoint: &Work, inner: &Frame) -> bool {
+        if self.column_insertions.notes.is_empty() && self.footnote_queue.is_empty() {
+            return false;
+        }
+
+        let mut found = vec![];
+        let insertions = [&self.column_insertions, &self.page_insertions];
+        for frame in insertions.iter().flat_map(|area| area.frames()).chain([inner]) {
+            find_in_frame_impl::<FootnoteElem>(&mut found, frame, Abs::zero());
+        }
+        let referenced: FxHashSet<Location> = found
+            .iter()
+            .map(|(_, note)| note)
+            .chain(&checkpoint.footnotes)
+            .filter_map(|note| note.location())
+            .collect();
+
+        let evicted = self.evicted.len();
+        let notes = self.column_insertions.notes.iter();
+        self.evicted.extend(notes.filter(|loc| !referenced.contains(loc)));
+        if self.evicted.len() > evicted {
+            return true;
+        }
+
+        // Queued footnotes whose references moved on, too, are handled again
+        // when their references come up. The others come after them.
+        self.footnote_queue
+            .retain(|note| note.location().is_some_and(|loc| referenced.contains(&loc)));
+        false
+    }
+
     /// Lay out the inner contents of a column.
     ///
     /// Pending floats and footnotes are also laid out at this step. For those,
@@ -437,7 +547,14 @@ impl Composer<'_, '_, '_> {
     ) -> Result<(Frame, Abs), RelayoutStop> {
         // Process pending footnotes.
         for note in std::mem::take(&mut self.work.footnotes) {
-            self.footnote(note, &mut regions.clone(), Abs::zero(), Migration::FORBID)?;
+            self.footnote(
+                note,
+                &mut regions.clone(),
+                Abs::zero(),
+                Migration::FORBID,
+                Migration::FORBID,
+                None,
+            )?;
         }
 
         // Process pending floats.
@@ -523,7 +640,7 @@ impl Composer<'_, '_, '_> {
         }
 
         // Handle footnotes in the float.
-        self.footnotes(regions, &frame, need, false, migration)?;
+        self.footnotes(regions, &frame, need, Origin::Atomic, migration)?;
 
         // Determine the float's vertical alignment. We can unwrap the inner
         // `Option` because `Custom(None)` is checked for during collection.
@@ -552,8 +669,8 @@ impl Composer<'_, '_, '_> {
     }
 
     /// Lays out footnotes in the `frame` if this is the root flow and there are
-    /// any. The value of `breakable` indicates whether the element that
-    /// produced the frame is breakable. If not, the frame is treated as atomic.
+    /// any. The value of `origin` indicates what produced the frame. The
+    /// footnotes in an atomic frame need all of it.
     ///
     /// The value of `migration` indicates whether footnote migration should be
     /// possible (at least for the first footnote found in the frame, as it is
@@ -566,7 +683,7 @@ impl Composer<'_, '_, '_> {
         regions: &Regions,
         frame: &Frame,
         flow_need: Abs,
-        breakable: bool,
+        origin: Origin,
         mut migration: Migration<M>,
     ) -> Result<(), FootnoteStop<M>> {
         // Footnotes are only supported at the root level.
@@ -581,6 +698,7 @@ impl Composer<'_, '_, '_> {
             let Some(note) = elem.to_packed::<FootnoteElem>() else { continue };
             notes.push((Abs::zero(), note.clone()));
         }
+        let tags = notes.len();
         find_in_frame_impl::<FootnoteElem>(&mut notes, frame, Abs::zero());
         if notes.is_empty() {
             return Ok(());
@@ -591,25 +709,59 @@ impl Composer<'_, '_, '_> {
 
         // The first footnote's origin frame should be migratable if the region
         // may progress (already checked by the footnote function) and if the
-        // origin frame isn't breakable (checked here).
-        if breakable {
+        // origin frame is atomic (checked here). Evicted footnotes may also
+        // move a placed origin. A breakable child never migrates, since its
+        // remains would be lost, but it may break before the footnote.
+        let mut evicted = migration;
+        if !matches!(origin, Origin::Atomic) {
             migration.forbid();
         }
+        if matches!(origin, Origin::Breakable(_)) {
+            evicted.forbid();
+        }
 
-        for (y, elem) in notes {
+        for (i, (y, elem)) in notes.iter().enumerate() {
             // The amount of space used by the in-flow content that contains the
-            // footnote marker. For a breakable frame, it's the y position of
-            // the marker. For an unbreakable frame, it's the full height.
-            let flow_need = if breakable { y } else { flow_need };
+            // footnote marker. For an atomic frame, it's the full height.
+            // Otherwise, it's the y position of the marker.
+            let flow_need = if matches!(origin, Origin::Atomic) { flow_need } else { *y };
+
+            // A breakable child only breaks before the first marker on a line.
+            let mut cut = None;
+            if let Origin::Breakable(child) = origin
+                && i >= tags
+                && (i == 0 || !notes[i - 1].0.approx_eq(*y))
+            {
+                let before = notes[tags..i].iter();
+                cut = Some(Cut {
+                    child,
+                    note: elem.location().unwrap(),
+                    height: (*y - Abs::pt(0.5)).max(Abs::zero()),
+                    keep: before.filter_map(|(_, note)| note.location()).collect(),
+                });
+            }
 
             // We only migrate the origin frame if the first footnote's first
             // line didn't fit.
             let migration = migration.take();
+            let evicted = evicted.take();
 
-            // Process the footnote.
-            match self.footnote(elem, &mut regions, flow_need, migration) {
+            let cuts = self.cuts.len();
+            match self.footnote(
+                elem.clone(),
+                &mut regions,
+                flow_need,
+                migration,
+                evicted,
+                cut,
+            ) {
                 // The footnote was already processed or queued.
                 Ok(()) => {}
+                // If a breakable child will break before this footnote, the ones
+                // after it don't matter.
+                Err(FootnoteStop::Relayout(ColumnScope)) if self.cuts.len() > cuts => {
+                    return Err(FootnoteStop::Relayout(ColumnScope));
+                }
                 // First handle more footnotes before relayouting.
                 Err(FootnoteStop::Relayout(ColumnScope)) => relayout = true,
                 // Either of
@@ -631,12 +783,17 @@ impl Composer<'_, '_, '_> {
     }
 
     /// Handles a single footnote.
+    ///
+    /// If its entry doesn't fit, its reference moves on by `migration` (or
+    /// `evicted` if the footnote was evicted from the column) or by a `cut`.
     fn footnote<M: Copy>(
         &mut self,
         elem: Packed<FootnoteElem>,
         regions: &mut Regions,
         flow_need: Abs,
         migration: Migration<M>,
+        evicted: Migration<M>,
+        cut: Option<Cut>,
     ) -> Result<(), FootnoteStop<M>> {
         // Ignore reference footnotes and already processed ones.
         let loc = elem.location().unwrap();
@@ -644,9 +801,18 @@ impl Composer<'_, '_, '_> {
             return Ok(());
         }
 
+        // If the footnote was evicted from this column, its reference moves on
+        // with it if possible. Otherwise, the entry is queued.
+        if self.evicted.contains(&loc) {
+            if let Some(stop) = self.move_reference(regions, evicted, cut) {
+                return Err(stop);
+            }
+            self.footnote_queue.push(elem);
+            return Ok(());
+        }
+
         // If there is already a queued spill or footnote, queue this one as
         // well. We don't want to disrupt the order.
-        let area = &mut self.column_insertions;
         if self.footnote_spill.is_some() || !self.footnote_queue.is_empty() {
             self.footnote_queue.push(elem);
             return Ok(());
@@ -656,7 +822,7 @@ impl Composer<'_, '_, '_> {
         // separator.
         let mut separator = None;
         let mut separator_need = Abs::zero();
-        if area.footnotes.is_empty() {
+        if self.column_insertions.footnotes.is_empty() {
             let frame =
                 layout_footnote_separator(self.engine, self.config, regions.base())?;
             separator_need += self.config.footnote.clearance + frame.height();
@@ -706,10 +872,8 @@ impl Composer<'_, '_, '_> {
         // `regions.may_progress()` must still be checked separately for
         // migration, regardless of the presence of flow need.
         if first.is_empty() && next.is_some() {
-            if let Some(m) = migration.into_inner()
-                && regions.may_progress()
-            {
-                return Err(FootnoteStop::MigrateOrigin(m));
+            if let Some(stop) = self.move_reference(regions, migration, cut) {
+                return Err(stop);
             } else if regions.may_progress() || !flow_need.is_zero() {
                 self.footnote_queue.push(elem);
                 return Ok(());
@@ -717,6 +881,7 @@ impl Composer<'_, '_, '_> {
         }
 
         // Save the separator.
+        let area = &mut self.column_insertions;
         if let Some(frame) = separator {
             area.push_footnote_separator(self.config, frame);
             regions.size.y -= separator_need;
@@ -725,6 +890,7 @@ impl Composer<'_, '_, '_> {
         // Save the footnote's frame.
         area.push_footnote(self.config, first);
         area.skips.push(loc);
+        area.notes.push(loc);
         regions.size.y -= note_need;
 
         // Save the spill.
@@ -734,7 +900,7 @@ impl Composer<'_, '_, '_> {
 
         // Lay out nested footnotes.
         for (_, note) in nested {
-            match self.footnote(note, regions, flow_need, migration) {
+            match self.footnote(note, regions, flow_need, migration, evicted, None) {
                 // This footnote was already processed or queued.
                 Ok(()) => {}
                 // Footnotes always request a relayout when processed for the
@@ -816,6 +982,35 @@ impl Composer<'_, '_, '_> {
         }
 
         Ok(())
+    }
+
+    /// Moves a footnote's reference on together with its entry, if possible:
+    /// Its origin breaks before it or migrates. Returns the stop to do so.
+    fn move_reference<M: Copy>(
+        &mut self,
+        regions: &Regions,
+        migration: Migration<M>,
+        cut: Option<Cut>,
+    ) -> Option<FootnoteStop<M>> {
+        if let Some(cut) = cut {
+            // If the child already breaks before the reference in this column,
+            // but it is there again, there's nothing we can do.
+            if self.cuts.iter().any(|other| other.note == cut.note) {
+                return None;
+            }
+            self.cuts.push(cut);
+            return Some(FootnoteStop::Relayout(ColumnScope));
+        }
+
+        let m = migration.into_inner().filter(|_| regions.may_progress())?;
+        Some(FootnoteStop::MigrateOrigin(m))
+    }
+
+    /// The highest of the requested breaks of a breakable child in the current
+    /// column, if any.
+    pub fn cut_of(&self, child: usize) -> Option<Cut> {
+        let cuts = self.cuts.iter().filter(|cut| cut.child == child);
+        cuts.min_by_key(|cut| cut.height).cloned()
     }
 
     /// Checks whether an insertion was already processed and doesn't need to be
@@ -900,7 +1095,7 @@ fn layout_column_separator(
 }
 
 /// An additive list of insertions.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Insertions<'a> {
     top_floats: Vec<(&'a PlacedChild, Frame)>,
     bottom_floats: Vec<(&'a PlacedChild, Frame)>,
@@ -911,6 +1106,9 @@ struct Insertions<'a> {
     footnote_size: Abs,
     width: Abs,
     skips: Vec<Location>,
+    /// The footnotes whose entries were laid out into the area (not counting
+    /// continued entries).
+    notes: Vec<Location>,
 }
 
 impl<'a> Insertions<'a> {
@@ -940,6 +1138,15 @@ impl<'a> Insertions<'a> {
         self.width.set_max(frame.width());
         self.footnote_size += config.footnote.gap + frame.height();
         self.footnotes.push(frame);
+    }
+
+    /// The frames of the floats and footnote entries in the area.
+    fn frames(&self) -> impl Iterator<Item = &Frame> {
+        self.top_floats
+            .iter()
+            .chain(&self.bottom_floats)
+            .map(|(_, frame)| frame)
+            .chain(&self.footnotes)
     }
 
     /// Add a footnote separator to the bottom area.

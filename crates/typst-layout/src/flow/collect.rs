@@ -1,6 +1,7 @@
 use std::cell::LazyCell;
 
 use comemo::{Track, Tracked, TrackedMut};
+use ecow::EcoVec;
 use typst_library::diag::{SourceResult, bail, warning};
 use typst_library::engine::{Engine, Route, Sink, Traced};
 use typst_library::foundations::{Packed, Resolve, Smart, StyleChain, Styles};
@@ -539,6 +540,9 @@ pub struct MultiSpill {
     /// Where the child continues. This only says how far its layout got, so
     /// that continuing with any regions neither loses nor duplicates content.
     pub state: BlockState,
+    /// The footnotes before whose references the child already broke at the
+    /// top of a whole region (see [`Cut`](super::compose::Cut)).
+    pub cuts: EcoVec<Location>,
 }
 
 /// A child that encapsulates a prepared placed element.

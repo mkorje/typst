@@ -284,7 +284,7 @@ pub fn layout_multi_block(
         width: consistent_width,
     });
 
-    Ok(BlockStep { frame, next, orphan, vacant })
+    Ok(BlockStep { frame, next, orphan, empty, vacant })
 }
 
 /// Where a breakable block continues.
@@ -309,8 +309,10 @@ pub struct BlockStep {
     /// a later one does.
     pub orphan: bool,
     /// Whether the frame holds nothing of the body, but at most the block's
-    /// own decoration, and nothing in it takes up space, like spacing or a
-    /// fixed height do.
+    /// own decoration.
+    pub empty: bool,
+    /// Whether, on top of that, nothing in the frame takes up space, like
+    /// spacing or a fixed height do.
     pub vacant: bool,
 }
 
