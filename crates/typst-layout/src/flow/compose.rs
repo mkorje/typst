@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
 
@@ -11,8 +10,8 @@ use typst_library::introspection::{
     SplitLocator, Tag,
 };
 use typst_library::layout::{
-    Abs, Axes, Dir, FixedAlignment, Fragment, Frame, FrameItem, FrameParent, Inherit,
-    OuterHAlignment, PlacementScope, Point, Region, Regions, Rel, Size,
+    Abs, Axes, Dir, FixedAlignment, Frame, FrameItem, FrameParent, Inherit, MultiState,
+    MultiStep, OuterHAlignment, PlacementScope, Point, Region, Regions, Rel, Size,
 };
 use typst_library::model::{
     ArtifactKind, FootnoteElem, FootnoteEntry, LineNumberingScope, Numbering,
@@ -23,6 +22,7 @@ use typst_utils::{NonZeroExt, Numeric};
 
 use super::distribute::distribute;
 use super::{Child, Config, FlowCx, FlowMode, LineNumberConfig, PlacedChild, Work};
+use crate::grid::is_empty_frame;
 
 /// A control flow event during layout.
 ///
@@ -193,7 +193,7 @@ pub struct Composer<'a, 'x, 'y> {
     // footnotes otherwise). For floats, we revisit them anyway, so it's okay to
     // use `work.floats` directly. This is not super clean; probably there's a
     // better way.
-    footnote_spill: Option<VecDeque<Frame>>,
+    footnote_spill: Option<FootnoteSpill>,
     footnote_queue: Vec<Packed<FootnoteElem>>,
 }
 
@@ -351,7 +351,7 @@ impl Composer<'_, '_, '_> {
 
         // Process footnote spill.
         if let Some(spill) = self.work.footnote_spill.take() {
-            self.footnote_spill(spill, regions.base())?;
+            self.footnote_spill(spill, regions)?;
         }
 
         // This loop can restart column layout when requested to do so by a
@@ -668,18 +668,13 @@ impl Composer<'_, '_, '_> {
         pod.expand.y = false;
         pod.size.y -= flow_need + separator_need + self.config.footnote.gap;
 
-        // Layout the footnote entry.
-        let frames = layout_footnote(self.engine, self.config, &elem, pod)?.into_frames();
+        // Layout the footnote entry's first part. The rest of it is laid out
+        // in the following regions, once their space is known.
+        let MultiStep { frame: first, next } =
+            layout_footnote(self.engine, self.config, &elem, pod, None)?;
 
-        // Find nested footnotes in the entry.
-        let nested = find_in_frames::<FootnoteElem>(&frames);
-
-        // Check if there are any non-empty frames.
-        let exist_non_empty_frame = frames.iter().any(|f| !f.is_empty());
-
-        // Extract the first frame.
-        let mut frames = VecDeque::from(frames);
-        let first = frames.pop_front().unwrap();
+        // Find nested footnotes in this part of the entry.
+        let nested = find_in_frame::<FootnoteElem>(&first);
         let note_need = self.config.footnote.gap + first.height();
 
         // If the first frame is empty, then none of its content fit. If
@@ -710,7 +705,7 @@ impl Composer<'_, '_, '_> {
         // original frame is not relevant for that check. Therefore,
         // `regions.may_progress()` must still be checked separately for
         // migration, regardless of the presence of flow need.
-        if first.is_empty() && exist_non_empty_frame {
+        if first.is_empty() && next.is_some() {
             if let Some(m) = migration.into_inner()
                 && regions.may_progress()
             {
@@ -733,8 +728,8 @@ impl Composer<'_, '_, '_> {
         regions.size.y -= note_need;
 
         // Save the spill.
-        if !frames.is_empty() {
-            self.footnote_spill = Some(frames);
+        if let Some(state) = next {
+            self.footnote_spill = Some(FootnoteSpill { elem, state });
         }
 
         // Lay out nested footnotes.
@@ -760,25 +755,64 @@ impl Composer<'_, '_, '_> {
         Err(FootnoteStop::Relayout(ColumnScope))
     }
 
-    /// Handles spillover from a footnote.
+    /// Lays out the next part of a footnote entry that didn't fully fit
+    /// into the previous region at the top of the column's footnote area.
     fn footnote_spill(
         &mut self,
-        mut frames: VecDeque<Frame>,
-        base: Size,
+        spill: FootnoteSpill,
+        regions: Regions,
     ) -> SourceResult<()> {
         let area = &mut self.column_insertions;
 
         // Create and save the separator.
-        let separator = layout_footnote_separator(self.engine, self.config, base)?;
+        let separator =
+            layout_footnote_separator(self.engine, self.config, regions.base())?;
         area.push_footnote_separator(self.config, separator);
 
+        // Lay out the entry's next part into the space left in the column
+        // below the separator. It is predicted to continue in a whole column.
+        // If not even its first line fits, it gets the whole column, which it
+        // is predicted to continue in, too. Since moving on to another region
+        // then doesn't help, the part holds at least some content even if
+        // nothing fits, so that the entry makes progress. It then overflows
+        // the separator, but stays in the column.
+        let full = regions.size.y;
+        let below = full - area.height() - self.config.footnote.gap;
+        let part = |engine: &mut Engine, height| {
+            let pod = Regions {
+                size: Size::new(regions.size.x, height),
+                expand: Axes::new(regions.expand.x, false),
+                full: regions.full,
+                backlog: &[],
+                last: Some(full),
+            };
+            layout_footnote(engine, self.config, &spill.elem, pod, Some(&spill.state))
+        };
+        let (step, sink) = self.engine.isolate(|engine| part(engine, below));
+        let mut step = step?;
+        if is_empty_frame(&step.frame) && step.next.is_some() {
+            step = part(self.engine, full)?;
+        } else {
+            self.engine.commit(sink);
+        }
+        let MultiStep { frame, next } = step;
+
+        // Footnotes referenced in this part are laid out after it, in this
+        // column if possible. They come before queued footnotes, which were
+        // only queued since this entry didn't fit, so they come after it.
+        let nested = find_in_frame::<FootnoteElem>(&frame);
+        if !nested.is_empty() {
+            let queued = std::mem::take(&mut self.work.footnotes);
+            self.work.footnotes =
+                nested.into_iter().map(|(_, note)| note).chain(queued).collect();
+        }
+
         // Save the footnote's frame.
-        let frame = frames.pop_front().unwrap();
-        area.push_footnote(self.config, frame);
+        self.column_insertions.push_footnote(self.config, frame);
 
         // Save the spill.
-        if !frames.is_empty() {
-            self.footnote_spill = Some(frames);
+        if let Some(state) = next {
+            self.footnote_spill = Some(FootnoteSpill { elem: spill.elem, state });
         }
 
         Ok(())
@@ -813,15 +847,17 @@ fn layout_footnote_separator(
     )
 }
 
-/// Lay out a footnote.
+/// Lay out a part of a footnote entry, continuing from the `state` of the
+/// previous part, if any.
 fn layout_footnote(
     engine: &mut Engine,
     config: &Config,
     elem: &Packed<FootnoteElem>,
     pod: Regions,
-) -> SourceResult<Fragment> {
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep> {
     let loc = elem.location().unwrap();
-    crate::layout_fragment(
+    let mut step = crate::flow::layout_fragment_step(
         engine,
         &FootnoteEntry::new(elem.clone())
             .pack()
@@ -832,13 +868,19 @@ fn layout_footnote(
         Locator::synthesize(loc),
         config.shared,
         pod,
-    )
-    .map(|mut fragment| {
-        for frame in &mut fragment {
-            frame.set_parent(FrameParent::new(loc, Inherit::No));
-        }
-        fragment
-    })
+        state,
+    )?;
+    step.frame.set_parent(FrameParent::new(loc, Inherit::No));
+    Ok(step)
+}
+
+/// A footnote entry that didn't fully fit into a region.
+#[derive(Clone, Hash)]
+pub struct FootnoteSpill {
+    /// The footnote.
+    elem: Packed<FootnoteElem>,
+    /// Where its entry continues.
+    state: MultiState,
 }
 
 /// Lay out the column separator, typically a line.
@@ -1176,15 +1218,6 @@ fn layout_line_number(
 fn find_in_frame<T: NativeElement>(frame: &Frame) -> Vec<(Abs, Packed<T>)> {
     let mut output = vec![];
     find_in_frame_impl(&mut output, frame, Abs::zero());
-    output
-}
-
-/// Collect all matching elements and their vertical positions in the frames.
-fn find_in_frames<T: NativeElement>(frames: &[Frame]) -> Vec<(Abs, Packed<T>)> {
-    let mut output = vec![];
-    for frame in frames {
-        find_in_frame_impl(&mut output, frame, Abs::zero());
-    }
     output
 }
 

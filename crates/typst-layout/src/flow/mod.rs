@@ -7,7 +7,6 @@ mod distribute;
 
 pub(crate) use self::block::unbreakable_pod;
 
-use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
@@ -39,7 +38,7 @@ use self::block::{BlockState, BlockStep, layout_multi_block, layout_single_block
 use self::collect::{
     Child, LineChild, MultiChild, MultiSpill, PlacedChild, SingleChild, collect,
 };
-use self::compose::compose;
+use self::compose::{FootnoteSpill, compose};
 
 /// Lays out content into a single region, producing a single frame.
 pub fn layout_frame(
@@ -524,7 +523,7 @@ struct Work {
     /// Queued footnotes that didn't fit in previous regions.
     footnotes: EcoVec<Packed<FootnoteElem>>,
     /// A footnote entry that didn't fully fit. Similar to `spill`.
-    footnote_spill: Option<VecDeque<Frame>>,
+    footnote_spill: Option<FootnoteSpill>,
     /// Queued tags that will be attached to the next frame.
     tags: EcoVec<usize>,
     /// Identifies floats and footnotes that can be skipped if visited because

@@ -279,6 +279,7 @@ d8ca6c26a937db112184139014c291d2 footnote-break-across-pages-float
 53b612da071872c6c50f71c6b6674d02 footnote-break-across-pages-nested
 84d915ba21a970614518d308618ef08b footnote-duplicate
 3df6c5e720ab6ef45f3b640f4e53d24a footnote-entry
+2dd03d3c45745b87df19b476500d7c2f footnote-entry-continued-below-separator
 3e74c477d2faad36cffcb5af73d87565 footnote-entry-outside-show-everything
 12cdaafdc948ada52384a230ae9ae92f footnote-float-priority
 e2d9d9d6d5ce4c4592c3a262994bb677 footnote-in-caption

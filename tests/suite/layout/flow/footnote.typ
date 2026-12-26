@@ -390,6 +390,15 @@ C
 
 #footnote[]
 
+--- footnote-entry-continued-below-separator paged ---
+// A footnote entry that continues on the next page is laid out into the space
+// below the separator there, so that the separator stays in the page's body
+// instead of moving into the top margin.
+#set page(height: 100pt, background: place(top, dy: 10pt, line(length: 100%, stroke: 0.5pt + red)))
+#set footnote.entry(clearance: 6pt, gap: 2pt)
+#set text(size: 8pt)
+A#footnote[#for i in range(1, 30) [Line #i.\ ]]
+
 --- footnote-entry-outside-show-everything paged ---
 // Footnote entries are laid out with the styles of the page, which don't
 // include those of a show rule for the whole document.
