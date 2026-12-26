@@ -609,6 +609,7 @@ d0768e52a1c1ec12695e47b8941fe359 grid-subheaders-repeat-replace-gutter-orphan-at
 e10310a8edd32a59806900b6682c57bd grid-subheaders-repeat-replace-multiple-levels
 7793d9c283e22d6dced7d669488d20e5 grid-subheaders-repeat-replace-orphan
 5112e1a869dd28f3537fa59a1a4864c9 grid-subheaders-repeat-replace-short-lived
+17bbed4b65f2fe59280087f3658b6ae3 grid-subheaders-repeat-replace-short-lived-columns
 efe664b415b7b953cb84c4c41512d8fd grid-subheaders-repeat-replace-with-footer
 380d8fc3bfe6e75691e6df5fec737ef3 grid-subheaders-repeat-replace-with-footer-orphan
 e35cff833dd06acd9cf8d0c0bb602133 grid-subheaders-repeat-short-lived-also-replaces

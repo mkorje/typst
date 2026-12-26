@@ -69,13 +69,15 @@ impl<'a> GridLayouter<'a> {
         // not be displayed anymore.
         let first_conflicting_pos =
             self.repeating_headers.partition_point(|h| h.level < first_level);
+        let repeating = self.repeating_headers.len();
         self.repeating_headers.truncate(first_conflicting_pos);
 
         // Ensure upcoming rows won't see that these headers will occupy any
-        // space in future regions anymore.
-        for removed_height in
-            self.current.repeating_header_heights.drain(first_conflicting_pos..)
-        {
+        // space in future regions anymore. Their heights are followed by those
+        // of pending headers, which remain, as they start repeating below.
+        let heights = &mut self.current.repeating_header_heights;
+        let end = repeating.min(heights.len());
+        for removed_height in heights.drain(first_conflicting_pos.min(end)..end) {
             self.current.repeating_header_height -= removed_height;
         }
 
