@@ -102,6 +102,9 @@ impl<'a> GridLayouter<'a> {
             // for every new region anyway, so it's rather unavoidable.
             let snapshot_created =
                 self.layout_new_headers(consecutive_headers, false, engine)?;
+            if self.retry {
+                return Ok(());
+            }
 
             // Queue the new headers for layout. They will remain in this
             // vector due to orphan prevention.
@@ -200,12 +203,11 @@ impl<'a> GridLayouter<'a> {
     /// region.
     ///
     /// Assumes the footer height for the current region has already been
-    /// calculated. Skips regions as necessary to fit all headers and all
-    /// footers.
+    /// calculated. Skips the region if not all headers and footers fit.
     pub fn layout_active_headers(&mut self, engine: &mut Engine) -> SourceResult<()> {
         // Generate different locations for content in headers across its
         // repetitions by assigning a unique number for each one.
-        let disambiguator = self.finished.len();
+        let disambiguator = self.region;
 
         let header_height = self.simulate_header_height(
             self.repeating_headers
@@ -217,44 +219,19 @@ impl<'a> GridLayouter<'a> {
             disambiguator,
         )?;
 
-        // We already take the footer into account below.
-        // While skipping regions, footer height won't be automatically
-        // re-calculated until the end.
-        let mut skipped_region = false;
-        while self.unbreakable_rows_left == 0
+        if self.unbreakable_rows_left == 0
             && !self.regions.size.y.fits(header_height)
             && self.may_progress_with_repeats()
         {
-            // Advance regions without any output until we can place the
-            // header and the footer.
+            // Advance to the next region without any output, to try to place the
+            // header and the footer there.
             self.finish_region_internal(
                 Frame::soft(Axes::splat(Abs::zero())),
                 vec![],
                 FinishedHeaderRowInfo::default(),
+                false,
             );
-
-            // TODO(layout model): re-calculate heights of headers and footers
-            // on each region if 'full' changes? (Assuming height doesn't
-            // change for now...)
-            //
-            // Would remove the footer height update below (move it here).
-            skipped_region = true;
-
-            self.regions.size.y -= self.current.footer_height;
-            self.current.initial_after_repeats = self.regions.size.y;
-        }
-
-        if let Some(footer) = &self.grid.footer
-            && footer.repeated
-            && skipped_region
-        {
-            // Simulate the footer again; the region's 'full' might have
-            // changed.
-            self.regions.size.y += self.current.footer_height;
-            self.current.footer_height = self
-                .simulate_footer(footer, &self.regions, engine, disambiguator)?
-                .height;
-            self.regions.size.y -= self.current.footer_height;
+            return Ok(());
         }
 
         let repeating_header_rows =
@@ -377,14 +354,14 @@ impl<'a> GridLayouter<'a> {
             0,
         )?;
 
-        while self.unbreakable_rows_left == 0
+        if self.unbreakable_rows_left == 0
             && !self.regions.size.y.fits(header_height)
             && self.may_progress_with_repeats()
         {
-            // Note that, after the first region skip, the new headers will go
-            // at the top of the region, but after the repeating headers that
-            // remained (which will be automatically placed in 'finish_region').
-            self.finish_region(engine, false)?;
+            // Note that, in the next region, the new headers will go at the top
+            // of the region, but after the repeating headers that remained.
+            self.break_before(engine)?;
+            return Ok(false);
         }
 
         // Remove new headers at the end of the region if the upcoming row
@@ -469,7 +446,8 @@ impl<'a> GridLayouter<'a> {
         )
     }
 
-    /// Updates `self.footer_height` by simulating the footer, and skips to fitting region.
+    /// Updates `self.footer_height` by simulating the footer, and skips the
+    /// region if it doesn't fit.
     pub fn prepare_footer(
         &mut self,
         footer: &Footer,
@@ -479,36 +457,28 @@ impl<'a> GridLayouter<'a> {
         let footer_height = self
             .simulate_footer(footer, &self.regions, engine, disambiguator)?
             .height;
-        let mut skipped_region = false;
-        while self.unbreakable_rows_left == 0
+        if self.unbreakable_rows_left == 0
             && !self.regions.size.y.fits(footer_height)
             && self.regions.may_progress()
         {
-            // Advance regions without any output until we can place the
-            // footer.
+            // Advance to the next region without any output, to try to place the
+            // footer there.
             self.finish_region_internal(
                 Frame::soft(Axes::splat(Abs::zero())),
                 vec![],
                 FinishedHeaderRowInfo::default(),
+                false,
             );
-            skipped_region = true;
         }
 
         // TODO(subfooters): Consider resetting header height etc. if we skip
-        // region. (Maybe move that step to `finish_region_internal`.)
+        // region.
         //
         // That is unnecessary at the moment as 'prepare_footers' is only
         // called at the start of the region, so header height is always zero
         // and no headers were placed so far, but what about when we can have
         // footers in the middle of the region? Let's think about this then.
-        self.current.footer_height = if skipped_region {
-            // Simulate the footer again; the region's 'full' might have
-            // changed.
-            self.simulate_footer(footer, &self.regions, engine, disambiguator)?
-                .height
-        } else {
-            footer_height
-        };
+        self.current.footer_height = footer_height;
 
         Ok(())
     }

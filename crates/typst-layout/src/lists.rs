@@ -7,8 +7,7 @@ use typst_library::engine::Engine;
 use typst_library::foundations::{Content, Context, Depth, Packed, Resolve, StyleChain};
 use typst_library::introspection::Locator;
 use typst_library::layout::{
-    Abs, Axes, Dir, Frame, FrameItem, Length, MultiState, MultiStep, Point, Region,
-    Regions, Size,
+    Abs, Axes, Dir, Frame, Length, MultiState, MultiStep, Point, Region, Regions, Size,
 };
 use typst_library::model::{
     EnumElem, ListElem, Numbering, ParElem, ParbreakElem, PdfMarkerTag,
@@ -17,6 +16,7 @@ use typst_library::text::TextElem;
 use typst_syntax::Span;
 use typst_utils::LazyHash;
 
+use crate::grid::is_empty_frame;
 use crate::stack::{StackLayoutChild, layout_stack_internal};
 
 /// Layout the list, one region at a time.
@@ -737,13 +737,4 @@ impl<'a> ItemLayouter<'a> {
         });
         MultiStep { frame, next }
     }
-}
-
-/// Check if a frame is empty (taken from grid layouting).
-///
-/// HACK: Also consider frames empty if they only contain tags. Table
-/// and grid cells need to be locatable for pdf accessibility, but
-/// the introspection tags interfere with the layouting.
-fn is_empty_frame(frame: &Frame) -> bool {
-    frame.items().all(|(_, item)| matches!(item, FrameItem::Tag(_)))
 }

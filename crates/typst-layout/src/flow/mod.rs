@@ -4,10 +4,8 @@ mod block;
 mod collect;
 mod compose;
 mod distribute;
-mod upfront;
 
 pub(crate) use self::block::unbreakable_pod;
-pub(crate) use self::upfront::layout_upfront;
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};

@@ -92,6 +92,15 @@ Hi
 #place(auto, float: true, rect(width: 100%, height: 150pt, fill: aqua))
 #block(breakable: true, stroke: red)[AAA.\ BBB.\ CCC.\ DDD.]
 
+--- flow-spill-restart-table paged ---
+// The same inside of a table cell. A table always draws its cells, so here, an
+// empty part is left behind.
+#set page(width: 200pt, height: 200pt, margin: 10pt)
+#set text(size: 10pt)
+#for i in range(10) [Filler #i.\ ]
+#place(auto, float: true, rect(width: 100%, height: 150pt, fill: aqua))
+#table(columns: 1, inset: 0pt, stroke: red)[AAA.\ BBB.\ CCC.\ DDD.]
+
 --- flow-spill-skip-full-region paged ---
 // The block's remains have no height. When the page they spill into is taken
 // up by a float, they must not be dropped, but move to the page after.

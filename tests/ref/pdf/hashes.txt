@@ -263,6 +263,7 @@ fcac8d00080f4153fedd8fdf32b115ef flow-heading-no-orphan-with-footnote
 45e70d7270b37c72ed18e66cbb65346f flow-heading-orphan-forced-with-footnote
 a5e12212082ae6695b84dcf1b380d691 flow-par-no-orphan-and-widow-lines
 d33240bbb9bcafadc35618780870f011 flow-spill-block-width-consistent
+6ae15c8e2451f81077be264aef1ca050 flow-spill-restart-table
 c3af14f76729606f9f275e88afb0839e flow-spill-restart-widow
 219522a37089904f386da070434c4bd9 flow-spill-skip-full-region
 c31d857e9706824d68f74a518c9c877b flow-widow-forced
@@ -398,6 +399,7 @@ b707235f767193fd7a0f3707d5a5ad1b gradient-text-rotate
 ac5a98f54d6b731f14db3c246b559622 gradient-transformed
 d6908eb807d02d9699c2969c227a0247 grid-align
 d9ae7cdd3908daafb589a07ea21edc31 grid-auto-shrink
+5ffecc6c9803fc0b51711f7edc8337eb grid-breakable-row-expanded-cell-ends
 5262eecd89a495f0197ae90521086b8f grid-breaking-expand-vertically
 701aca947ae8d664ae69ff445e573221 grid-calendar
 f5d5456ff3b0c13e5d29b8d76ca991f2 grid-cell-align-override
@@ -455,7 +457,7 @@ b9e5884f59de5044a6c1c8b36486337c grid-funcs-gutter
 dcf41b583831d48b4e7ffa4029732491 grid-gutter-fr
 97e792092ce2266adf5daf8a2e46d59e grid-header-and-footer-containing-rowspan
 650ac9d8b28c17897d4dc66c5a978207 grid-header-and-footer-empty
-58ea170789504cac29056bfbffe8d5df grid-header-and-footer-lack-of-space
+18d6a81727885ab481a84fe49608e0fb grid-header-and-footer-lack-of-space
 8e68a6bdec4607a3eadf3f1117172acf grid-header-and-footer-orphan-prevention
 e3280835a733f31b47bd567a8f47b8e2 grid-header-and-large-auto-contiguous
 4569ae2ee1e1dd979e1b907a8c21e7ff grid-header-and-rowspan-contiguous-1
@@ -474,7 +476,7 @@ b469858000db0d0c0916e605002c4749 grid-header-footer-block-with-fixed-height
 fb6d32fce62dfccedcf1bc43fff5884b grid-header-hline-and-vline
 0bb10df8985a35c3b0c7b1f288f9fdc0 grid-header-hline-bottom
 7322ca6734aaa2cd91156946f9e46cb0 grid-header-hline-bottom-manually
-cf4e141301025a9a446007d8e4558148 grid-header-lack-of-space
+5d6ccf607ba123dcd24ffeec42ab51c1 grid-header-lack-of-space
 78d243306029396181e395dc8a0601a9 grid-header-last-child
 674972298277380563d32dec2b832a89 grid-header-multiple
 966ef44aad8f9f016592b36b445ad3c8 grid-header-multiple-unordered
@@ -499,7 +501,7 @@ c7dcdbe15f1f1667985638b998d68444 grid-header-stroke-edge-cases
 2e250cba9f6a79d9e5fbc81c3f93e243 grid-header-too-large-non-repeating-orphan
 b1ff72984465251dea00a4fec997ed09 grid-header-too-large-repeating-orphan
 dc1c0c9c506cb417c4e5d5817b6f4086 grid-header-too-large-repeating-orphan-not-at-first-row
-08e0cdfa433e8a2fa4cb9fea125abb12 grid-header-too-large-repeating-orphan-with-footer
+1910ef3bb53c4bb8584696e9d9e96bc2 grid-header-too-large-repeating-orphan-with-footer
 459823d4662becbf0a02feafca38df53 grid-headers
 7a576a3bd31a5806f0115ddbb471c0b6 grid-headers-gutter
 75a307c11d3934c86ff709b27ba2143f grid-headers-no-repeat
@@ -519,6 +521,7 @@ f2f14434814afc4e18f6f993dbce079a grid-rowspan-cell-order
 0152cd88af60a7f88d8c39522c7e1e1d grid-rowspan-excessive
 a9cd6b9334a82be692f9962ad93c04fe grid-rowspan-excessive-gutter
 fd5f2abf2254dfce50abe76162ec55ac grid-rowspan-fixed-size
+86993efc9e7ec65991df6e834a9e84fe grid-rowspan-footnotes-ahead
 5d6536525a6f94bf059a6b7792d979be grid-rowspan-gutter
 06a7baf5a2e1536c647640ed5830957a grid-rowspan-in-all-columns-stroke
 19726375a8a8a24e083cbdcf193c33ff grid-rowspan-in-all-columns-stroke-gutter
@@ -528,20 +531,20 @@ c263545073b19bce3699ec3f212de7b5 grid-rowspan-over-fr-row-at-start
 234864d7d88c814cc04b1ab853cb174e grid-rowspan-split-1
 b2926f40b2ac9f588f95ff68b279c7f3 grid-rowspan-split-10
 fcfd5d730d68f7c8c4fe13c2fff61832 grid-rowspan-split-11
-4b88706245b73e034a41ca6b04ec2411 grid-rowspan-split-12
+99a6a93316426c411e1861c24594b9e2 grid-rowspan-split-12
 85a6b75013d2633dd4b800a9ade358c3 grid-rowspan-split-13
 42fa97217aa95d541c14d84e34a70ee5 grid-rowspan-split-14
 1dc30ea4ea8a66919e68ef83a8568996 grid-rowspan-split-15
 a23282b62c36b6b33e29d67be5821d04 grid-rowspan-split-16
 7cf9d50fa143be0b56441f6eb64bf5dd grid-rowspan-split-17
-b5f4a4405814b471e12008dfb6e34c83 grid-rowspan-split-2
+4c10c373e9327804e09d8a08f22306d5 grid-rowspan-split-2
 f1a7ef5372b4c5ac287275c55baa9cd0 grid-rowspan-split-3
 77a2fcc284d35e945575729ef394a37f grid-rowspan-split-4
 79bdeef5569ec205b1c542679be3a2e7 grid-rowspan-split-5
 32a117e47380aa77ee31b19ce2a8b958 grid-rowspan-split-6
 38ffc6cbd68d194ee881e1b1283236cf grid-rowspan-split-7
 dd5fcd34cd9c958ec78e5d99b100757c grid-rowspan-split-8
-622194767775840bdec051b6f4218706 grid-rowspan-split-9
+ae5e038b1d60f305a5cf32e0f4647206 grid-rowspan-split-9
 b4f29460a17caa7daf079292de3e4a64 grid-rowspan-unbreakable-1
 f88ac1d715e63e5764efe7c600dd83f7 grid-rowspan-unbreakable-2
 70721ce2efcce307d4be38b2e10847b6 grid-rtl
@@ -551,7 +554,7 @@ f88ac1d715e63e5764efe7c600dd83f7 grid-rowspan-unbreakable-2
 4f4a6d99e943624bbe3fd7a7973e9077 grid-rtl-counter
 0515072d4f60a84c3f830d39e3e8ceb5 grid-rtl-header
 41035be3aa49666b309aff37739ac5b7 grid-rtl-multiple-regions
-66ced9cdc1906734149114249f90135a grid-rtl-rowspan
+8d1f1ed2bdcd634b046826bd114ce5b6 grid-rtl-rowspan
 d332692fe749ea4cb403e3b17db42f39 grid-rtl-rowspan-counter-equal
 880b82b596ab5ca3902cdc5acf1b7740 grid-rtl-rowspan-counter-mixed-1
 a6bf8b52a8f1791b7c21fbe8e5d8c1e9 grid-rtl-rowspan-counter-mixed-2
@@ -626,7 +629,7 @@ a0a0d93819cff3e5bc3421142dd750d6 grid-subheaders-repeating-orphan-prevention
 0241c31f1098bec1f322748d7cd911b6 grid-subheaders-short-lived-no-orphan-prevention
 f7e108aa5bab082b9aa2a43e98db8b34 grid-subheaders-too-large-non-repeating-orphan-before-auto
 1b1bdc0e7af3d117cae1c005db210674 grid-subheaders-too-large-non-repeating-orphan-before-relative
-927b063f1d39f809c857f5fd7b32fc01 grid-subheaders-too-large-repeating-orphan-before-auto
+69df914db710d4e41e17ede76c4fcb18 grid-subheaders-too-large-repeating-orphan-before-auto
 bb7868c6dfba3eef5001aa1064935259 grid-subheaders-too-large-repeating-orphan-before-relative
 60da2a9ce4349cd7b7a7f76642fc90ab grid-trailing-linebreak-region-overflow
 fee90e64c2d93d9b908e46aae4766cbb heading-basic

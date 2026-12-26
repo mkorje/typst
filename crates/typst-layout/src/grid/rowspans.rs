@@ -2,12 +2,15 @@ use typst_library::diag::SourceResult;
 use typst_library::engine::Engine;
 use typst_library::foundations::Resolve;
 use typst_library::layout::grid::resolve::Repeatable;
-use typst_library::layout::{Abs, Axes, Frame, Point, Region, Regions, Size, Sizing};
+use typst_library::layout::{
+    Abs, Axes, Frame, MultiState, Point, Region, Regions, Size, Sizing,
+};
 
 use super::layouter::{Row, points};
 use super::{Cell, GridLayouter, layout_cell};
 
 /// All information needed to layout a single rowspan.
+#[derive(Clone, Hash)]
 pub struct Rowspan {
     /// First column of this rowspan.
     pub x: usize,
@@ -31,13 +34,10 @@ pub struct Rowspan {
     pub dy: Abs,
     /// The index of the first region this rowspan appears in.
     pub first_region: usize,
-    /// The full height in the first region this rowspan appears in, for
-    /// relative sizing.
-    pub region_full: Abs,
-    /// The vertical space available for this rowspan in each region.
-    pub heights: Vec<Abs>,
+    /// The vertical space available for this rowspan in the current region.
+    pub height: Abs,
     /// The index of the largest resolved spanned row so far.
-    /// Once a spanned row is resolved and its height added to `heights`, this
+    /// Once a spanned row is resolved and its height added to `height`, this
     /// number is increased. Older rows, even if repeated through e.g. a
     /// header, will no longer contribute height to this rowspan.
     ///
@@ -45,6 +45,9 @@ pub struct Rowspan {
     pub max_resolved_row: Option<usize>,
     /// See [`RowState::is_being_repeated`](super::layouter::RowState::is_being_repeated).
     pub is_being_repeated: bool,
+    /// Where the rowspan continues after its parts in previous regions, if it
+    /// does.
+    pub state: Option<MultiState>,
 }
 
 /// The output of the simulation of an unbreakable row group.
@@ -72,9 +75,8 @@ pub struct CellMeasurementData<'layouter> {
     /// resorting to unsafe hacks.
     pub backlog: Option<&'layouter [Abs]>,
     /// If the backlog needs to be built from scratch instead of reusing the
-    /// one at the current region, which is the case of a multi-region rowspan
-    /// (needs to join its backlog of already laid out heights with the current
-    /// backlog), then this vector will store the new backlog.
+    /// one at the current region, which is the case if there are repeating
+    /// headers or footers, then this vector will store the new backlog.
     pub custom_backlog: Vec<Abs>,
     /// The full height of the first region of the cell.
     /// Infinite when the auto row is unbreakable.
@@ -85,25 +87,25 @@ pub struct CellMeasurementData<'layouter> {
     /// The total height of previous rows spanned by the cell in the current
     /// region (so far).
     pub height_in_this_region: Abs,
-    /// The amount of previous regions spanned by the cell.
-    /// They are skipped for measurement purposes.
-    pub frames_in_previous_regions: usize,
+    /// The rowspan, if it started at a previous region. Only its remaining
+    /// parts are measured.
+    pub started_rowspan: Option<&'layouter Rowspan>,
 }
 
 impl GridLayouter<'_> {
-    /// Layout a rowspan over the already finished regions, plus the current
-    /// region's frame and height of resolved header rows, if it wasn't
-    /// finished yet (because we're being called from `finish_region`, but note
-    /// that this function is also called once after all regions are finished,
-    /// in which case `current_region_data` is `None`).
+    /// Layout the part of a rowspan in the current region into the region's
+    /// frame, given the height of resolved header rows.
     ///
-    /// We need to do this only once we already know the heights of all
-    /// spanned rows, which is only possible after laying out the last row
-    /// spanned by the rowspan (or some row immediately after the last one).
+    /// We can do this only once we already know the heights of all rows it
+    /// spans in the region. Its rows in the next regions aren't known yet, so
+    /// unless this is its last part, we predict the next region like when
+    /// measuring the rowspan.
     pub fn layout_rowspan(
         &mut self,
-        rowspan_data: Rowspan,
-        current_region_data: Option<(&mut Frame, Abs)>,
+        rowspan_data: &mut Rowspan,
+        output: &mut Frame,
+        header_dy: Abs,
+        is_last: bool,
         engine: &mut Engine,
     ) -> SourceResult<()> {
         let Rowspan {
@@ -115,15 +117,15 @@ impl GridLayouter<'_> {
             dx,
             dy,
             first_region,
-            region_full,
-            heights,
             is_being_repeated,
             ..
-        } = rowspan_data;
-        let [first_height, backlog @ ..] = heights.as_slice() else {
+        } = *rowspan_data;
+        let height = std::mem::take(&mut rowspan_data.height);
+        let is_first = first_region == self.region;
+        if !is_first && rowspan_data.state.is_none() {
             // Nothing to layout.
             return Ok(());
-        };
+        }
         let cell = self.grid.cell(x, y).unwrap();
         let width = self.cell_spanned_width(cell, x);
         // In RTL cells expand to the left, thus the position
@@ -131,11 +133,17 @@ impl GridLayouter<'_> {
         let dx = if self.is_rtl { self.width - (dx + width) } else { dx };
 
         // Prepare regions.
-        let size = Size::new(width, *first_height);
+        let size = Size::new(width, height);
         let mut pod: Regions = Region::new(size, Axes::splat(true)).into();
-        pod.backlog = backlog;
+        if !is_last {
+            let next = self.regions.backlog.first().copied().or(self.regions.last);
+            pod.last = next.map(|height| {
+                height - self.current.repeating_header_height - self.current.footer_height
+            });
+        }
 
-        if !is_effectively_unbreakable
+        if is_first
+            && !is_effectively_unbreakable
             && self.grid.rows[y..][..rowspan]
                 .iter()
                 .any(|spanned_row| spanned_row == &Sizing::Auto)
@@ -144,56 +152,29 @@ impl GridLayouter<'_> {
             // '100%' as the full page height, at least at its first region.
             // This is consistent with how it is measured, and with how
             // non-rowspan cells behave in auto rows.
-            pod.full = region_full;
+            pod.full = self.regions.full;
         }
 
-        // Push the layouted frames directly into the finished frames.
         let locator = self.cell_locator(Axes::new(x, y), disambiguator);
-        let fragment =
-            layout_cell(cell, engine, locator, self.styles, pod, is_being_repeated)?;
-        let (current_region, current_header_row_height) = current_region_data.unzip();
+        let state = rowspan_data.state.as_ref();
+        let step = layout_cell(
+            cell,
+            engine,
+            locator,
+            self.styles,
+            pod,
+            is_being_repeated,
+            state,
+        )?;
+        rowspan_data.state = step.next;
 
-        // Clever trick to process finished header rows:
-        // - If there are grid headers, the vector will be filled with one
-        // finished header row height per region, so, chaining with the height
-        // for the current one, we get the header row height for each region.
-        //
-        // - But if there are no grid headers, the vector will be empty, so in
-        // theory the regions and resolved header row heights wouldn't match.
-        // But that's fine - 'current_header_row_height' can only be either
-        // 'Some(zero)' or 'None' in such a case, and for all other rows we
-        // append infinite zeros. That is, in such a case, the resolved header
-        // row height is always zero, so that's our fallback.
-        let finished_header_rows = self
-            .finished_header_rows
-            .iter()
-            .map(|info| info.repeated_height)
-            .chain(current_header_row_height)
-            .chain(std::iter::repeat(Abs::zero()));
-
-        for ((i, (finished, header_dy)), frame) in self
-            .finished
-            .iter_mut()
-            .chain(current_region)
-            .zip(finished_header_rows)
-            .skip(first_region)
-            .enumerate()
-            .zip(fragment)
-        {
-            let dy = if i == 0 {
-                // At first, we draw the rowspan starting at its expected
-                // vertical offset in the first region.
-                dy
-            } else {
-                // The rowspan continuation starts after the header (thus,
-                // at a position after the sum of the laid out header
-                // rows). Without a header, this is zero, so the rowspan can
-                // start at the very top of the region as usual.
-                header_dy
-            };
-
-            finished.push_frame(Point::new(dx, dy), frame);
-        }
+        // At first, we draw the rowspan starting at its expected vertical
+        // offset in the first region. The rowspan continuation starts after the
+        // header (thus, at a position after the sum of the laid out header
+        // rows). Without a header, this is zero, so the rowspan can start at
+        // the very top of the region as usual.
+        let dy = if is_first { dy } else { header_dy };
+        output.push_frame(Point::new(dx, dy), step.frame);
 
         Ok(())
     }
@@ -221,19 +202,19 @@ impl GridLayouter<'_> {
                     // The four fields below will be updated in 'finish_region'.
                     dy: Abs::zero(),
                     first_region: usize::MAX,
-                    region_full: Abs::zero(),
-                    heights: vec![],
+                    height: Abs::zero(),
                     max_resolved_row: None,
                     is_being_repeated: self.row_state.is_being_repeated,
+                    state: None,
                 });
             }
         }
     }
 
     /// Checks if the upcoming rows will be grouped together under an
-    /// unbreakable row group, and, if so, advances regions until there is
-    /// enough space for them. This can be needed, for example, if there's an
-    /// unbreakable rowspan crossing those rows.
+    /// unbreakable row group, and, if so, advances to the next region if there
+    /// isn't enough space for them. This can be needed, for example, if there's
+    /// an unbreakable rowspan crossing those rows.
     pub fn check_for_unbreakable_rows(
         &mut self,
         current_row: usize,
@@ -265,10 +246,10 @@ impl GridLayouter<'_> {
             )?;
 
             // Skip to fitting region.
-            while !self.regions.size.y.fits(row_group.height)
+            if !self.regions.size.y.fits(row_group.height)
                 && self.may_progress_with_repeats()
             {
-                self.finish_region(engine, false)?;
+                return self.break_before(engine);
             }
 
             // Update unbreakable rows left.
@@ -343,6 +324,7 @@ impl GridLayouter<'_> {
                         false,
                         unbreakable_rows_left,
                         Some(&row_group),
+                        None,
                     )?
                     .unwrap()
                     .first()
@@ -390,10 +372,9 @@ impl GridLayouter<'_> {
         let rowspan = self.grid.effective_rowspan_of_cell(cell);
 
         // This variable is used to construct a custom backlog if the cell
-        // is a rowspan, or if headers or footers are used. When measuring, we
-        // join the heights from previous regions to the current backlog to
-        // form a rowspan's expected backlog. We also subtract the header's
-        // and footer's heights from all regions.
+        // spans multiple regions and headers or footers are used. When
+        // measuring, we subtract the header's and footer's heights from all
+        // regions.
         let mut custom_backlog: Vec<Abs> = vec![];
 
         // This function is used to subtract the expected header and footer
@@ -450,15 +431,12 @@ impl GridLayouter<'_> {
         // 5. The total height of the cell covered by previously spanned
         // rows in this region. This is used by rowspans to be able to tell
         // how much the auto row needs to expand.
-        // 6. The amount of frames laid out by this cell in previous
-        // regions. When the cell isn't a rowspan, this is always zero.
-        // These frames are skipped after measuring.
         let height;
         let backlog;
         let full;
         let last;
         let height_in_this_region;
-        let frames_in_previous_regions;
+        let mut started_rowspan = None;
 
         if rowspan == 1 {
             // Not a rowspan, so the cell only occupies this row. Therefore:
@@ -471,12 +449,10 @@ impl GridLayouter<'_> {
             // each upcoming size, if there is a header or footer.
             // 3. Use the same full region height.
             // 4. No height occupied by this cell in this region so far.
-            // 5. Yes, this cell started in this region.
             height = if breakable { self.regions.size.y } else { Abs::inf() };
             (backlog, last) = subtract_header_footer_height_from_regions();
             full = if breakable { self.regions.full } else { Abs::inf() };
             height_in_this_region = Abs::zero();
-            frames_in_previous_regions = 0;
         } else {
             // Height of the rowspan covered by spanned rows in the current
             // region.
@@ -508,71 +484,33 @@ impl GridLayouter<'_> {
 
             height_in_this_region = laid_out_height + unbreakable_height;
 
-            // Ensure we will measure the rowspan with the correct heights.
-            // For that, we will gather the total height spanned by this
-            // rowspan in previous regions.
-            if let Some((rowspan_full, [rowspan_height, rowspan_other_heights @ ..])) =
-                self.rowspans
-                    .iter()
-                    .find(|data| data.x == parent.x && data.y == parent.y)
-                    .map(|data| (data.region_full, &*data.heights))
+            if let Some(data) = self
+                .rowspans
+                .iter()
+                .find(|data| data.x == parent.x && data.y == parent.y)
+                .filter(|data| data.first_region < self.region)
             {
-                // The rowspan started in a previous region (as it already
-                // has at least one region height).
-                // Therefore, its initial height will be the height in its
-                // first spanned region, and the backlog will be the
-                // remaining heights, plus the current region's size, plus
-                // the current backlog.
-                frames_in_previous_regions = rowspan_other_heights.len() + 1;
+                // The rowspan started in a previous region, and its parts in
+                // previous regions were already laid out. Therefore, measure
+                // how it continues from the top of the current region.
+                started_rowspan = Some(data);
 
-                let heights_up_to_current_region = rowspan_other_heights
-                    .iter()
-                    .copied()
-                    .chain(std::iter::once(if breakable {
-                        // Here we are calculating the available height for a
-                        // rowspan from the top of the current region, so
-                        // we have to use initial header heights (note that
-                        // header height can change in the middle of the
-                        // region).
-                        self.current.initial_after_repeats
-                    } else {
-                        // When measuring unbreakable auto rows, infinite
-                        // height is available for content to expand.
-                        Abs::inf()
-                    }));
-
-                custom_backlog = if breakable {
-                    // This auto row is breakable. Therefore, join the
-                    // rowspan's already laid out heights with the current
-                    // region's height and current backlog to ensure a good
-                    // level of accuracy in the measurements.
-                    //
-                    // Assume only repeating headers will survive starting at
-                    // the next region.
-                    let backlog = self.regions.backlog.iter().map(|&size| {
-                        size - self.current.repeating_header_height
-                            - self.current.footer_height
-                    });
-
-                    heights_up_to_current_region.chain(backlog).collect::<Vec<_>>()
+                height = if breakable {
+                    // Here we are calculating the available height for a
+                    // rowspan from the top of the current region, so
+                    // we have to use initial header heights (note that
+                    // header height can change in the middle of the
+                    // region).
+                    self.current.initial_after_repeats
                 } else {
-                    // No extra backlog if this is an unbreakable auto row.
-                    // Ensure, when measuring, that the rowspan can be laid
-                    // out through all spanned rows which were already laid
-                    // out so far, but don't go further than this region.
-                    heights_up_to_current_region.collect::<Vec<_>>()
+                    // When measuring unbreakable auto rows, infinite
+                    // height is available for content to expand.
+                    Abs::inf()
                 };
-
-                height = *rowspan_height;
-                backlog = None;
-                full = rowspan_full;
-                last = self.regions.last.map(|size| {
-                    size - self.current.repeating_header_height
-                        - self.current.footer_height
-                });
+                (backlog, last) = subtract_header_footer_height_from_regions();
+                full = height;
             } else {
-                // The rowspan started in the current region, as its vector
-                // of heights in regions is currently empty.
+                // The rowspan started in the current region.
                 // Therefore, the initial height it has available will be
                 // the current available size, plus the size spanned in
                 // previous rows in this region (and/or unbreakable row
@@ -587,7 +525,6 @@ impl GridLayouter<'_> {
                 };
                 (backlog, last) = subtract_header_footer_height_from_regions();
                 full = if breakable { self.regions.full } else { Abs::inf() };
-                frames_in_previous_regions = 0;
             }
         }
 
@@ -600,7 +537,7 @@ impl GridLayouter<'_> {
             full,
             last,
             height_in_this_region,
-            frames_in_previous_regions,
+            started_rowspan,
         }
     }
 

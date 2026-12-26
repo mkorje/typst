@@ -300,3 +300,16 @@ The following:
 #fn()
 
 Result: #context st.get()
+
+--- grid-breakable-row-expanded-cell-ends paged large ---
+// The cells of a row that breaks across regions are laid out into the row's
+// regions, which expand, so their layout continues with empty frames after
+// their content ended. The row must still end when the content of its cells
+// does, which is told by their measurement.
+#set page(width: 220pt, height: 120pt, margin: 8pt)
+#set text(11pt)
+#table(columns: 2, [#columns(2)[#columns(2)[P0.0.0.0 epsilon delta zeta zeta epsilon zeta lambda lambda iota gamma#footnote[F0.0.0.0 lambda epsilon gamma alpha lambda beta beta kappa zeta alpha beta epsilon delta eta eta kappa theta kappa beta lambda lambda beta]
+P0.0.0.3 zeta mu kappa zeta]
+$ x_0 &= 80 \ x_1 &= 54 \ x_2 &= 79 \ x_3 &= 3 \ x_4 &= 81 \ x_5 &= 70 \ x_6 &= 62 \ x_7 &= 3 $
+#columns(1)[P0.2.3.0 alpha iota iota delta alpha iota alpha alpha zeta beta iota gamma zeta kappa theta eta mu eta kappa gamma zeta eta delta beta gamma
+P0.2.3.2 beta epsilon lambda mu delta epsilon delta beta zeta theta mu theta alpha epsilon iota epsilon iota epsilon iota gamma zeta iota mu epsilon#footnote[F0.2.3.2 beta beta theta theta epsilon alpha epsilon lambda eta epsilon zeta mu lambda gamma gamma beta]]]], [P0x mu lambda iota eta epsilon eta eta zeta beta beta iota iota theta zeta beta#footnote[F0x eta theta alpha kappa mu mu]])

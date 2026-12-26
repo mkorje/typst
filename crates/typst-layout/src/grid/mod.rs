@@ -4,6 +4,7 @@ mod repeated;
 mod rowspans;
 
 pub use self::layouter::GridLayouter;
+pub(crate) use self::layouter::is_empty_frame;
 
 use typst_library::diag::SourceResult;
 use typst_library::engine::Engine;
@@ -11,8 +12,8 @@ use typst_library::foundations::{Content, NativeElement, Packed, StyleChain};
 use typst_library::introspection::{Location, Locator, SplitLocator, Tag, TagFlags};
 use typst_library::layout::grid::resolve::Cell;
 use typst_library::layout::{
-    Fragment, FrameItem, FrameParent, GridCell, GridElem, Inherit, MultiState, MultiStep,
-    Point, Regions,
+    FrameItem, FrameParent, GridCell, GridElem, Inherit, MultiState, MultiStep, Point,
+    Regions,
 };
 use typst_library::model::{TableCell, TableElem};
 
@@ -21,9 +22,9 @@ use self::lines::{
     LineSegment, generate_line_segments, hline_stroke_at_column, vline_stroke_at_row,
 };
 use self::rowspans::{Rowspan, UnbreakableRowGroup};
-use crate::flow::layout_upfront;
 
-/// Layout the cell into the given regions.
+/// Layout the part of the cell in the current region, continuing from the state
+/// after the previous one, if any.
 ///
 /// The `disambiguator` indicates which instance of this cell this should be
 /// layouted as. For normal cells, it is always `0`, but for headers and
@@ -36,14 +37,19 @@ pub fn layout_cell(
     styles: StyleChain,
     regions: Regions,
     is_repeated: bool,
-) -> SourceResult<Fragment> {
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep> {
+    let state = state.map(MultiState::get::<CellState>);
+
     // HACK: manually generate tags for table and grid cells. Ideally table and
     // grid cells could just be marked as locatable, but the tags are somehow
     // considered significant for layouting. This hack together with a check in
     // the grid layouter makes the test suite pass.
     let mut locator = locator.split();
     let mut tags = None;
-    if let Some(table_cell) = cell.body.to_packed::<TableCell>() {
+    if state.is_some() {
+        // The tags are in the first region.
+    } else if let Some(table_cell) = cell.body.to_packed::<TableCell>() {
         let mut table_cell = table_cell.clone();
         table_cell.is_repeated.set(is_repeated);
         tags = Some(generate_tags(table_cell, &mut locator, engine));
@@ -54,17 +60,24 @@ pub fn layout_cell(
     }
 
     let locator = locator.next(&cell.body.span());
-    let fragment = crate::layout_fragment(engine, &cell.body, locator, styles, regions)?;
+    let mut step = crate::flow::layout_fragment_step(
+        engine,
+        &cell.body,
+        locator,
+        styles,
+        regions,
+        state.map(|state| &state.body),
+    )?;
 
     // Manually insert tags.
-    let mut frames = fragment.into_frames();
-    if let Some((elem, loc, key)) = tags
-        && let Some((first, remainder)) = frames.split_first_mut()
-    {
+    let mut parent = state.and_then(|state| state.parent);
+    if let Some((elem, loc, key)) = tags {
         let flags = TagFlags { introspectable: true, tagged: true };
-        if remainder.is_empty() {
-            first.prepend(Point::zero(), FrameItem::Tag(Tag::Start(elem, flags)));
-            first.push(Point::zero(), FrameItem::Tag(Tag::End(loc, key, flags)));
+        if step.next.is_none() {
+            step.frame
+                .prepend(Point::zero(), FrameItem::Tag(Tag::Start(elem, flags)));
+            step.frame
+                .push(Point::zero(), FrameItem::Tag(Tag::End(loc, key, flags)));
         } else {
             // If there is more than one frame, set the logical parent of all
             // frames to the cell, which converts them to group frames. Then
@@ -73,17 +86,28 @@ pub fn layout_cell(
             // in the introspector, since logical children are currently
             // inserted immediately after the start tag of the parent element
             // preceding any content within the parent element's tags.
-            for frame in &mut frames {
-                frame.set_parent(FrameParent::new(loc, Inherit::Yes));
-            }
-            frames.first_mut().unwrap().prepend_multiple([
+            parent = Some(loc);
+            step.frame.set_parent(FrameParent::new(loc, Inherit::Yes));
+            step.frame.prepend_multiple([
                 (Point::zero(), FrameItem::Tag(Tag::Start(elem, flags))),
                 (Point::zero(), FrameItem::Tag(Tag::End(loc, key, flags))),
             ]);
         }
+    } else if let Some(loc) = parent {
+        step.frame.set_parent(FrameParent::new(loc, Inherit::Yes));
     }
 
-    Ok(Fragment::frames(frames))
+    step.next = step.next.map(|body| MultiState::new(CellState { body, parent }));
+    Ok(step)
+}
+
+/// Where a cell continues after a region.
+#[derive(Hash)]
+struct CellState {
+    /// Where the cell's body continues.
+    body: MultiState,
+    /// The logical parent of the cell's frames.
+    parent: Option<Location>,
 }
 
 fn generate_tags<T: NativeElement>(
@@ -97,7 +121,7 @@ fn generate_tags<T: NativeElement>(
     (cell.pack(), loc, key)
 }
 
-/// Layout the grid.
+/// Layout the grid, one region at a time.
 #[typst_macros::time(span = elem.span())]
 pub fn layout_grid(
     elem: &Packed<GridElem>,
@@ -108,12 +132,11 @@ pub fn layout_grid(
     state: Option<&MultiState>,
 ) -> SourceResult<MultiStep> {
     let grid = elem.grid.as_ref().unwrap();
-    layout_upfront(regions, state, |regions| {
-        GridLayouter::new(grid, regions, locator, styles, elem.span()).layout(engine)
-    })
+    let state = state.map(MultiState::get);
+    GridLayouter::new(grid, regions, locator, styles, elem.span(), state).layout(engine)
 }
 
-/// Layout the table.
+/// Layout the table, one region at a time.
 #[typst_macros::time(span = elem.span())]
 pub fn layout_table(
     elem: &Packed<TableElem>,
@@ -124,7 +147,6 @@ pub fn layout_table(
     state: Option<&MultiState>,
 ) -> SourceResult<MultiStep> {
     let grid = elem.grid.as_ref().unwrap();
-    layout_upfront(regions, state, |regions| {
-        GridLayouter::new(grid, regions, locator, styles, elem.span()).layout(engine)
-    })
+    let state = state.map(MultiState::get);
+    GridLayouter::new(grid, regions, locator, styles, elem.span(), state).layout(engine)
 }

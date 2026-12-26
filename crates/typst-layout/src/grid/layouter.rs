@@ -1,6 +1,6 @@
 use std::fmt::Debug;
+use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
 use typst_library::diag::{SourceResult, bail};
 use typst_library::engine::Engine;
 use typst_library::foundations::{Resolve, StyleChain};
@@ -10,48 +10,59 @@ use typst_library::layout::grid::resolve::{
 };
 use typst_library::layout::resolve::Entry;
 use typst_library::layout::{
-    Abs, Axes, Dir, Fr, Fragment, Frame, FrameItem, Length, Point, Region, Regions, Rel,
-    Size, Sizing,
+    Abs, Axes, Dir, Fr, Frame, FrameItem, Length, MultiState, MultiStep, Point, Region,
+    Regions, Rel, Size, Sizing,
 };
 use typst_library::text::TextElem;
 use typst_library::visualize::Geometry;
 use typst_syntax::Span;
-use typst_utils::Numeric;
+use typst_utils::{LazyHash, Numeric};
 
 use super::{
     LineSegment, Rowspan, UnbreakableRowGroup, generate_line_segments,
     hline_stroke_at_column, layout_cell, vline_stroke_at_row,
 };
 
-/// Performs grid layout.
+/// Performs grid layout for one region.
 pub struct GridLayouter<'a> {
     /// The grid of cells.
     pub(super) grid: &'a CellGrid,
     /// The regions to layout children into.
     pub(super) regions: Regions<'a>,
-    /// The locators for the each cell in the cell grid.
-    pub(super) cell_locators: FxHashMap<Axes<usize>, Locator<'a>>,
+    /// The grid's locator.
+    locator: Locator<'a>,
+    /// The local hashes of the locators for each cell in the cell grid, row by
+    /// row. Merged positions have none.
+    cell_locators: Arc<LazyHash<Vec<u128>>>,
     /// The inherited styles.
     pub(super) styles: StyleChain<'a>,
     /// Resolved column sizes.
     pub(super) rcols: Vec<Abs>,
     /// The sum of `rcols`.
     pub(super) width: Abs,
-    /// Resolved row sizes, by region.
-    pub(super) rrows: Vec<Vec<RowPiece>>,
     /// The amount of unbreakable rows remaining to be laid out in the
     /// current unbreakable row group. While this is positive, no region breaks
     /// should occur.
     pub(super) unbreakable_rows_left: usize,
-    /// Rowspans not yet laid out because not all of their spanned rows were
-    /// laid out yet.
+    /// Rowspans not yet fully laid out because not all of their spanned rows
+    /// were laid out yet.
     pub(super) rowspans: Vec<Rowspan>,
     /// Grid layout state for the current region.
     pub(super) current: Current,
-    /// Frames for finished regions.
-    pub(super) finished: Vec<Frame>,
-    /// The amount and height of header rows on each finished region.
-    pub(super) finished_header_rows: Vec<FinishedHeaderRowInfo>,
+    /// The index of the current region.
+    pub(super) region: usize,
+    /// The current region, once it is finished. Then, layout stops.
+    finished: Option<FinishedRegion>,
+    /// The next row to lay out.
+    y: usize,
+    /// Whether the region was finished before anything of row `y` was placed,
+    /// so that the row must be laid out again in the next region.
+    pub(super) retry: bool,
+    /// Whether row `y` was already moved to this region because one of its
+    /// cells would have been empty in the previous one.
+    skipped: bool,
+    /// The breakable auto row that continues in the next region, if any.
+    pending_row: Option<PendingRow>,
     /// Whether this is an RTL grid.
     pub(super) is_rtl: bool,
     /// Currently repeating headers, one per level. Sorted by increasing
@@ -73,6 +84,50 @@ pub struct GridLayouter<'a> {
     pub(super) row_state: RowState,
     /// The span of the grid element.
     pub(super) span: Span,
+}
+
+/// Where a grid continues after a region. This only says how far layout got.
+#[derive(Hash)]
+pub struct GridState {
+    region: usize,
+    cell_locators: Arc<LazyHash<Vec<u128>>>,
+    rcols: Vec<Abs>,
+    rowspans: Vec<Rowspan>,
+    /// The first rows of the repeating headers.
+    repeating_headers: Vec<usize>,
+    /// The number of pending headers, which come right before the upcoming ones.
+    pending_headers: usize,
+    /// The number of upcoming headers.
+    upcoming_headers: usize,
+    y: usize,
+    skipped: bool,
+    pending_row: Option<PendingRow>,
+}
+
+/// A breakable auto row that is laid out one region at a time.
+///
+/// In each region, its cells are first measured to determine its height and
+/// whether it continues. Then, they are laid out into that height. Rowspans
+/// ending in the row are measured, but laid out separately.
+#[derive(Clone, Hash)]
+struct PendingRow {
+    y: usize,
+    cells: Vec<PendingCell>,
+}
+
+/// A cell of a [`PendingRow`].
+#[derive(Clone, Hash)]
+struct PendingCell {
+    x: usize,
+    /// The cell's horizontal offset in the row.
+    dx: Abs,
+    width: Abs,
+    /// Where the measurement of the cell continues. It ends with the cell's
+    /// content.
+    measure: Option<MultiState>,
+    /// Where the layout of the cell continues. Since the cell expands to the
+    /// row's height, it ends with the row.
+    output: Option<MultiState>,
 }
 
 /// Grid layout state for the current region. This should be reset or updated
@@ -190,6 +245,18 @@ pub(super) struct RowState {
     pub(super) is_being_repeated: bool,
 }
 
+/// A finished region.
+struct FinishedRegion {
+    /// The region's frame, without lines and backgrounds.
+    frame: Frame,
+    /// Resolved row sizes.
+    rows: Vec<RowPiece>,
+    /// The amount and height of header rows.
+    header_rows: FinishedHeaderRowInfo,
+    /// Whether this is the grid's last region.
+    last: bool,
+}
+
 /// Data about laid out repeated header rows for a specific finished region.
 #[derive(Debug, Default)]
 pub(super) struct FinishedHeaderRowInfo {
@@ -198,8 +265,6 @@ pub(super) struct FinishedHeaderRowInfo {
     /// The end bound of the row range of the last repeated header at the top
     /// of the region.
     pub(super) last_repeated_header_end: usize,
-    /// The total height of repeated headers at the top of the region.
-    pub(super) repeated_height: Abs,
 }
 
 /// Details about a resulting row piece.
@@ -217,7 +282,7 @@ pub(super) enum Row {
     /// Finished row frame of auto or relative row with y index.
     /// The last parameter indicates whether or not this is the last region
     /// where this row is laid out, and it can only be false when a row uses
-    /// `layout_multi_row`, which in turn is only used by breakable auto rows.
+    /// `layout_breakable_row`, which in turn is only used by breakable auto rows.
     Frame(Frame, usize, bool),
     /// Fractional row with y index and disambiguator.
     Fr(Fr, usize, usize),
@@ -234,7 +299,8 @@ impl Row {
 }
 
 impl<'a> GridLayouter<'a> {
-    /// Create a new grid layouter.
+    /// Create a new grid layouter, which continues from the state after the
+    /// previous region, if any.
     ///
     /// This prepares grid layout by unifying content and gutter tracks.
     pub fn new(
@@ -243,6 +309,7 @@ impl<'a> GridLayouter<'a> {
         locator: Locator<'a>,
         styles: StyleChain<'a>,
         span: Span,
+        state: Option<&GridState>,
     ) -> Self {
         // We use these regions for auto row measurement. Since at that moment,
         // columns are already sized, we can enable horizontal expansion.
@@ -250,29 +317,38 @@ impl<'a> GridLayouter<'a> {
         regions.expand = Axes::new(true, false);
 
         // Prepare the locators for each cell in the cell grid.
-        let mut locator = locator.split();
-        let mut cell_locators = FxHashMap::default();
-        for y in 0..grid.rows.len() {
-            for x in 0..grid.cols.len() {
-                let Some(Entry::Cell(cell)) = grid.entry(x, y) else {
-                    continue;
-                };
-                cell_locators.insert(Axes::new(x, y), locator.next(&cell.body.span()));
+        let cell_locators = state.map(|state| state.cell_locators.clone());
+        let cell_locators = cell_locators.unwrap_or_else(|| {
+            let mut split = locator.relayout().split();
+            let mut locals = vec![0; grid.rows.len() * grid.cols.len()];
+            for y in 0..grid.rows.len() {
+                for x in 0..grid.cols.len() {
+                    let Some(Entry::Cell(cell)) = grid.entry(x, y) else {
+                        continue;
+                    };
+                    locals[y * grid.cols.len() + x] =
+                        split.next(&cell.body.span()).local();
+                }
             }
-        }
+            Arc::new(LazyHash::new(locals))
+        });
 
-        Self {
+        let mut layouter = Self {
             grid,
             regions,
+            locator,
             cell_locators,
             styles,
             rcols: vec![Abs::zero(); grid.cols.len()],
             width: Abs::zero(),
-            rrows: vec![],
             unbreakable_rows_left: 0,
             rowspans: vec![],
-            finished: vec![],
-            finished_header_rows: vec![],
+            region: 0,
+            finished: None,
+            y: 0,
+            retry: false,
+            skipped: false,
+            pending_row: None,
             is_rtl: styles.resolve(TextElem::dir) == Dir::RTL,
             repeating_headers: vec![],
             upcoming_headers: &grid.headers,
@@ -291,6 +367,46 @@ impl<'a> GridLayouter<'a> {
                 footer_height: Abs::zero(),
             },
             span,
+        };
+
+        if let Some(state) = state {
+            let upcoming = grid.headers.len() - state.upcoming_headers;
+            let pending = upcoming - state.pending_headers;
+            let is_repeating =
+                |header: &&Header| state.repeating_headers.contains(&header.range.start);
+            layouter.region = state.region;
+            layouter.rcols = state.rcols.clone();
+            layouter.width = state.rcols.iter().sum();
+            layouter.rowspans = state.rowspans.clone();
+            layouter.repeating_headers =
+                grid.headers.iter().map(|h| &**h).filter(is_repeating).collect();
+            layouter.pending_headers = &grid.headers[pending..upcoming];
+            layouter.upcoming_headers = &grid.headers[upcoming..];
+            layouter.y = state.y;
+            layouter.skipped = state.skipped;
+            layouter.pending_row = state.pending_row.clone();
+        }
+
+        layouter
+    }
+
+    /// The state from which the next region is laid out.
+    fn into_state(self) -> GridState {
+        GridState {
+            region: self.region + 1,
+            cell_locators: self.cell_locators,
+            rcols: self.rcols,
+            rowspans: self.rowspans,
+            repeating_headers: self
+                .repeating_headers
+                .iter()
+                .map(|header| header.range.start)
+                .collect(),
+            pending_headers: self.pending_headers.len(),
+            upcoming_headers: self.upcoming_headers.len(),
+            y: self.y,
+            skipped: self.skipped,
+            pending_row: self.pending_row,
         }
     }
 
@@ -300,7 +416,8 @@ impl<'a> GridLayouter<'a> {
         pos: Axes<usize>,
         disambiguator: usize,
     ) -> Locator<'a> {
-        let mut cell_locator = self.cell_locators[&pos].relayout();
+        let local = self.cell_locators[pos.y * self.grid.cols.len() + pos.x];
+        let mut cell_locator = self.locator.with_local(local);
 
         // The disambiguator is used for repeated cells, e.g. in repeated headers.
         if disambiguator > 0 {
@@ -310,28 +427,55 @@ impl<'a> GridLayouter<'a> {
         cell_locator
     }
 
-    /// Determines the columns sizes and then layouts the grid row-by-row.
-    pub fn layout(mut self, engine: &mut Engine) -> SourceResult<Fragment> {
-        self.measure_columns(engine)?;
+    /// Determines the columns sizes and then layouts the grid row-by-row, until
+    /// the region is finished.
+    pub fn layout(mut self, engine: &mut Engine) -> SourceResult<MultiStep> {
+        if self.region == 0 {
+            self.measure_columns(engine)?;
+        }
 
         if let Some(footer) = &self.grid.footer
             && footer.repeated
         {
-            // Ensure rows in the first region will be aware of the
-            // possible presence of the footer.
-            self.prepare_footer(footer, engine, 0)?;
-            self.regions.size.y -= self.current.footer_height;
-            self.current.initial_after_repeats = self.regions.size.y;
+            // Ensure rows in the region will be aware of the possible presence
+            // of the footer.
+            self.prepare_footer(footer, engine, self.region)?;
         }
 
-        let mut y = 0;
+        // Ensure rows don't try to overrun the footer.
+        self.regions.size.y -= self.current.footer_height;
+        self.current.initial_after_repeats = self.regions.size.y;
+
+        if self.finished.is_none()
+            && (!self.repeating_headers.is_empty() || !self.pending_headers.is_empty())
+        {
+            // Add headers to the region.
+            self.layout_active_headers(engine)?;
+        }
+
+        // Continue the row that broke across the previous region and this one.
+        if self.finished.is_none()
+            && let Some(row) = self.pending_row.take()
+        {
+            self.layout_breakable_row(engine, row, false)?;
+        }
+
         let mut consecutive_header_count = 0;
-        while y < self.grid.rows.len() {
+        while self.finished.is_none() && self.y < self.grid.rows.len() {
+            let y = self.y;
             if let Some(next_header) = self.upcoming_headers.get(consecutive_header_count)
                 && next_header.range.contains(&y)
             {
+                let upcoming_headers = self.upcoming_headers;
                 self.place_new_headers(&mut consecutive_header_count, engine)?;
-                y = next_header.range.end;
+                if self.retry {
+                    // Place all consecutive headers in the next region.
+                    self.upcoming_headers = upcoming_headers;
+                    self.y = upcoming_headers[0].range.start;
+                    break;
+                }
+
+                self.y = next_header.range.end;
 
                 // Skip header rows during normal layout.
                 continue;
@@ -342,14 +486,17 @@ impl<'a> GridLayouter<'a> {
                 && y >= footer.start
             {
                 if y == footer.start {
-                    self.layout_footer(footer, engine, self.finished.len(), false)?;
+                    self.layout_footer(footer, engine, self.region, false)?;
                     self.flush_orphans();
                 }
-                y = footer.end;
+                self.y = footer.end;
                 continue;
             }
 
             self.layout_row(y, engine, 0)?;
+            if self.retry {
+                break;
+            }
 
             // After the first non-header row is placed, pending headers are no
             // longer orphans and can repeat, so we move them to repeating
@@ -364,27 +511,20 @@ impl<'a> GridLayouter<'a> {
             // here just in case.
             self.flush_orphans();
 
-            y += 1;
+            self.y += 1;
+            self.skipped = false;
         }
 
-        self.finish_region(engine, true)?;
-
-        // Layout any missing rowspans.
-        // There are only two possibilities for rowspans not yet laid out
-        // (usually, a rowspan is laid out as soon as its last row, or any row
-        // after it, is laid out):
-        // 1. The rowspan was fully empty and only spanned fully empty auto
-        // rows, which were all prevented from being laid out. Those rowspans
-        // are ignored by 'layout_rowspan', and are not of any concern.
-        //
-        // 2. The rowspan's last row was an auto row at the last region which
-        // was not laid out, and no other rows were laid out after it. Those
-        // might still need to be laid out, so we check for them.
-        for rowspan in std::mem::take(&mut self.rowspans) {
-            self.layout_rowspan(rowspan, None, engine)?;
+        if self.finished.is_none() {
+            self.finish_region(engine, true)?;
         }
 
-        self.render_fills_strokes()
+        let FinishedRegion { mut frame, rows, header_rows, last } =
+            self.finished.take().unwrap();
+        self.render_fills_strokes(&mut frame, &rows, &header_rows, last);
+
+        let next = (!last).then(|| MultiState::new(self.into_state()));
+        Ok(MultiStep { frame, next })
     }
 
     /// Layout a row with a certain initial state, returning the final state.
@@ -421,6 +561,14 @@ impl<'a> GridLayouter<'a> {
         Ok(())
     }
 
+    /// Finishes the region before the current row, which didn't fit into it and
+    /// is laid out again in the next one.
+    pub(super) fn break_before(&mut self, engine: &mut Engine) -> SourceResult<()> {
+        self.retry = true;
+        self.rowspans.retain(|rowspan| rowspan.y != self.y);
+        self.finish_region(engine, false)
+    }
+
     /// Layout the given row using the current state.
     pub(super) fn layout_row_internal(
         &mut self,
@@ -430,16 +578,24 @@ impl<'a> GridLayouter<'a> {
     ) -> SourceResult<()> {
         // Skip to next region if current one is full, but only for content
         // rows, not for gutter rows, and only if we aren't laying out an
-        // unbreakable group of rows.
+        // unbreakable group of rows. If nothing but repeated headers and
+        // footers fill the region, this wouldn't help.
         let is_content_row = !self.grid.is_gutter_track(y);
-        if self.unbreakable_rows_left == 0 && self.regions.is_full() && is_content_row {
-            self.finish_region(engine, false)?;
+        if self.unbreakable_rows_left == 0
+            && Abs::zero().fits(self.regions.size.y)
+            && self.may_progress_with_repeats()
+            && is_content_row
+        {
+            return self.break_before(engine);
         }
 
         if is_content_row {
             // Gutter rows have no rowspans or possibly unbreakable cells.
             self.check_for_rowspans(disambiguator, y);
             self.check_for_unbreakable_rows(y, engine)?;
+            if self.finished.is_some() {
+                return Ok(());
+            }
         }
 
         // Don't layout gutter rows at the top of a region.
@@ -464,21 +620,14 @@ impl<'a> GridLayouter<'a> {
     }
 
     /// Add lines and backgrounds.
-    fn render_fills_strokes(mut self) -> SourceResult<Fragment> {
-        let mut finished = std::mem::take(&mut self.finished);
-        let frame_amount = finished.len();
-        for (((frame_index, frame), rows), finished_header_rows) in
-            finished.iter_mut().enumerate().zip(&self.rrows).zip(
-                self.finished_header_rows
-                    .iter()
-                    .map(Some)
-                    .chain(std::iter::repeat(None)),
-            )
-        {
-            if self.rcols.is_empty() || rows.is_empty() {
-                continue;
-            }
-
+    fn render_fills_strokes(
+        &self,
+        frame: &mut Frame,
+        rows: &[RowPiece],
+        finished_header_rows: &FinishedHeaderRowInfo,
+        in_last_region: bool,
+    ) {
+        if !self.rcols.is_empty() && !rows.is_empty() {
             // Render grid lines.
             // We collect lines into a vector before rendering so we can sort
             // them based on thickness, such that the lines with largest
@@ -635,7 +784,7 @@ impl<'a> GridLayouter<'a> {
                 // This will store the end bound of the last header if the
                 // current iteration is calculating lines under it.
                 let last_repeated_header_end_above = match finished_header_rows {
-                    Some(info) if prev_y.is_some() && i == info.repeated_amount => {
+                    info if prev_y.is_some() && i == info.repeated_amount => {
                         Some(info.last_repeated_header_end)
                     }
                     _ => None,
@@ -752,7 +901,6 @@ impl<'a> GridLayouter<'a> {
                 // When we're in the last region, the bottom border stroke
                 // doesn't necessarily gain priority like it does in previous
                 // regions.
-                let in_last_region = frame_index + 1 == frame_amount;
 
                 // Determine all different line segments we have to draw in
                 // this row, and convert them to points and shapes.
@@ -907,8 +1055,6 @@ impl<'a> GridLayouter<'a> {
                     .chain(lines.into_iter().map(|(_, _, point, shape)| (point, shape))),
             );
         }
-
-        Ok(Fragment::frames(finished))
     }
 
     /// Determine all column sizes.
@@ -1085,8 +1231,9 @@ impl<'a> GridLayouter<'a> {
                     self.styles,
                     pod.into(),
                     self.row_state.is_being_repeated,
+                    None,
                 )?
-                .into_frame();
+                .frame;
                 resolved.set_max(frame.width() - already_covered_width);
             }
 
@@ -1152,37 +1299,33 @@ impl<'a> GridLayouter<'a> {
         disambiguator: usize,
         y: usize,
     ) -> SourceResult<()> {
-        // Determine the size for each region of the row. If the first region
-        // ends up empty for some column, skip the region and remeasure.
-        let mut resolved = match self.measure_auto_row(
-            engine,
-            disambiguator,
-            y,
-            true,
-            self.unbreakable_rows_left,
-            None,
-        )? {
-            Some(resolved) => resolved,
-            None => {
-                self.finish_region(engine, false)?;
-                self.measure_auto_row(
-                    engine,
-                    disambiguator,
-                    y,
-                    false,
-                    self.unbreakable_rows_left,
-                    None,
-                )?
-                .unwrap()
-            }
-        };
-
-        // Nothing to layout.
-        if resolved.is_empty() {
-            return Ok(());
+        if self.unbreakable_rows_left == 0 {
+            let offsets = points(self.rcols.iter().copied());
+            let cells = (0..self.rcols.len())
+                .zip(offsets)
+                .filter_map(|(x, dx)| {
+                    // Rowspans have a separate layout step
+                    let cell = self.grid.cell(x, y).filter(|c| c.rowspan.get() == 1)?;
+                    let width = self.cell_spanned_width(cell, x);
+                    Some(PendingCell { x, dx, width, measure: None, output: None })
+                })
+                .collect();
+            return self.layout_breakable_row(engine, PendingRow { y, cells }, true);
         }
 
-        // Layout into a single region.
+        let resolved = self
+            .measure_auto_row(
+                engine,
+                disambiguator,
+                y,
+                false,
+                self.unbreakable_rows_left,
+                None,
+                None,
+            )?
+            .unwrap();
+
+        // Layout into a single region, unless there is nothing to layout.
         if let &[first] = resolved.as_slice() {
             let frame = self.layout_single_row(engine, disambiguator, first, y)?;
             self.push_row(frame, y, true);
@@ -1191,45 +1334,155 @@ impl<'a> GridLayouter<'a> {
                 // Add to header height, as we are in a header row.
                 *row_height += first;
             }
+        }
 
+        Ok(())
+    }
+
+    /// Layout the part of a breakable auto row in the current region.
+    fn layout_breakable_row(
+        &mut self,
+        engine: &mut Engine,
+        mut row: PendingRow,
+        is_first: bool,
+    ) -> SourceResult<()> {
+        let y = row.y;
+        let can_skip = is_first && !self.skipped;
+
+        // Subtract header and footer height from the upcoming regions. Ignore
+        // non-repeating headers as they only appear on the first region by
+        // definition.
+        let mut backlog = vec![];
+        let mut pod = self.regions.map(&mut backlog, |size| {
+            Size::new(
+                size.x,
+                size.y
+                    - self.current.repeating_header_height
+                    - self.current.footer_height,
+            )
+        });
+        pod.size = self.regions.size;
+        pod.full = if is_first { self.regions.full } else { pod.size.y };
+
+        // Determine the height the cells need in this region. If the first
+        // region ends up empty for some cell, skip the region and remeasure.
+        let mut height = None;
+        for cell in &mut row.cells {
+            if !is_first && cell.measure.is_none() {
+                continue;
+            }
+
+            pod.size.x = cell.width;
+            let MultiStep { frame, next } =
+                self.layout_pending_cell(engine, y, cell, pod, cell.measure.as_ref())?;
+
+            if can_skip
+                && is_empty_frame(&frame)
+                && crate::flow::peek_remaining(
+                    engine,
+                    pod,
+                    next.clone(),
+                    |engine, pod, state| {
+                        self.layout_pending_cell(engine, y, cell, pod, Some(state))
+                    },
+                    |frame| !is_empty_frame(frame),
+                )?
+                .last()
+                .is_some_and(|frame| !is_empty_frame(frame))
+            {
+                self.skipped = true;
+                return self.break_before(engine);
+            }
+
+            height = height.max(Some(frame.height()));
+            cell.measure = next;
+        }
+
+        // Expand the row for rowspans.
+        let Some(resolved) =
+            self.measure_auto_row(engine, 0, y, can_skip, 0, None, height)?
+        else {
+            self.skipped = true;
+            return self.break_before(engine);
+        };
+
+        // Nothing to layout.
+        if is_first && resolved.is_empty() {
+            return Ok(());
+        }
+
+        let mut height = resolved.first().copied().unwrap_or_default();
+        let is_last =
+            resolved.len() <= 1 && row.cells.iter().all(|cell| cell.measure.is_none());
+
+        // Layout into a single region.
+        if is_first && is_last {
+            let frame = self.layout_single_row(engine, 0, height, y)?;
+            self.push_row(frame, y, true);
             return Ok(());
         }
 
         // Expand all but the last region.
         // Skip the first region if the space is eaten up by an fr row.
-        let len = resolved.len();
-        for ((i, region), target) in
-            self.regions
-                .iter()
-                .enumerate()
-                .zip(&mut resolved[..len - 1])
-                .skip(self.current.lrows.iter().any(|row| matches!(row, Row::Fr(..)))
-                    as usize)
-        {
-            // Subtract header and footer heights from the region height when
-            // it's not the first. Ignore non-repeating headers as they only
-            // appear on the first region by definition.
-            target.set_max(
-                region.y
-                    - if i > 0 {
-                        self.current.repeating_header_height + self.current.footer_height
-                    } else {
-                        Abs::zero()
-                    },
-            );
+        let has_fr = self.current.lrows.iter().any(|row| matches!(row, Row::Fr(..)));
+        if !is_last && (!is_first || !has_fr) {
+            height.set_max(pod.size.y);
         }
 
-        // Layout into multiple regions.
-        let fragment = self.layout_multi_row(engine, disambiguator, &resolved, y)?;
-        let len = fragment.len();
-        for (i, frame) in fragment.into_iter().enumerate() {
-            self.push_row(frame, y, i + 1 == len);
-            if i + 1 < len {
-                self.finish_region(engine, false)?;
+        // The heights of the row in the upcoming regions aren't known yet, so
+        // predict that it fills them.
+        let last = pod.last.filter(|_| pod.backlog.is_empty());
+        let upcoming = if is_last { &[] } else { last.as_slice() };
+        let backlog = if is_last { &[] } else { pod.backlog };
+        let mut pod = Regions {
+            size: Size::new(self.width, height),
+            full: if is_first { pod.full } else { height },
+            backlog: if backlog.is_empty() { upcoming } else { backlog },
+            last: None,
+            expand: Axes::splat(true),
+        };
+
+        let mut output = Frame::soft(pod.size);
+        for cell in &mut row.cells {
+            if !is_first && cell.output.is_none() {
+                continue;
             }
+
+            pod.size.x = cell.width;
+            let MultiStep { frame, next } =
+                self.layout_pending_cell(engine, y, cell, pod, cell.output.as_ref())?;
+            let mut pos = Point::with_x(cell.dx);
+            if self.is_rtl {
+                // In RTL cells expand to the left, thus the
+                // position must additionally be offset by the
+                // cell's width.
+                pos.x = self.width - (cell.dx + cell.width);
+            }
+            output.push_frame(pos, frame);
+            cell.output = next;
+        }
+
+        self.push_row(output, y, is_last);
+        if !is_last {
+            self.pending_row = Some(row);
+            self.finish_region(engine, false)?;
         }
 
         Ok(())
+    }
+
+    /// Layout one region of a cell in a breakable auto row.
+    fn layout_pending_cell(
+        &self,
+        engine: &mut Engine,
+        y: usize,
+        cell: &PendingCell,
+        pod: Regions,
+        state: Option<&MultiState>,
+    ) -> SourceResult<MultiStep> {
+        let locator = self.cell_locator(Axes::new(cell.x, y), 0);
+        let cell = self.grid.cell(cell.x, y).unwrap();
+        layout_cell(cell, engine, locator, self.styles, pod, false, state)
     }
 
     /// Measure the regions sizes of an auto row. The option is always `Some(_)`
@@ -1240,6 +1493,9 @@ impl<'a> GridLayouter<'a> {
     /// The `row_group_data` option is used within the unbreakable row group
     /// simulator to predict the height of the auto row if previous rows in the
     /// group were placed in the same region.
+    /// If the row is breakable, only rowspans are measured, since its other
+    /// cells already were. They need the height `measured` in this region.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn measure_auto_row(
         &self,
         engine: &mut Engine,
@@ -1248,9 +1504,10 @@ impl<'a> GridLayouter<'a> {
         can_skip: bool,
         unbreakable_rows_left: usize,
         row_group_data: Option<&UnbreakableRowGroup>,
+        measured: Option<Abs>,
     ) -> SourceResult<Option<Vec<Abs>>> {
         let breakable = unbreakable_rows_left == 0;
-        let mut resolved: Vec<Abs> = vec![];
+        let mut resolved: Vec<Abs> = measured.into_iter().collect();
         let mut pending_rowspans: Vec<(usize, usize, Vec<Abs>)> = vec![];
 
         for x in 0..self.rcols.len() {
@@ -1284,6 +1541,8 @@ impl<'a> GridLayouter<'a> {
                     // spanned auto row.
                     continue;
                 }
+            } else if breakable {
+                continue;
             }
 
             let measurement_data = self.prepare_auto_row_cell_measurement(
@@ -1302,15 +1561,6 @@ impl<'a> GridLayouter<'a> {
                 // effort.
                 let mut pod: Regions = Region::new(size, self.regions.expand).into();
                 pod.full = measurement_data.full;
-
-                if measurement_data.frames_in_previous_regions > 0 {
-                    // Best effort to conciliate a breakable rowspan which
-                    // started at a previous region going through an
-                    // unbreakable auto row. Ensure it goes through previously
-                    // laid out regions, but stops at this one when measuring.
-                    pod.backlog = backlog;
-                }
-
                 pod
             } else {
                 // This row is breakable, so measure the cell normally, with
@@ -1324,28 +1574,35 @@ impl<'a> GridLayouter<'a> {
                 pod
             };
 
-            let locator = self.cell_locator(parent, disambiguator);
-            let frames = layout_cell(
-                cell,
-                engine,
-                locator,
-                self.styles,
-                pod,
-                self.row_state.is_being_repeated,
-            )?
-            .into_frames();
-
-            // HACK: Also consider frames empty if they only contain tags. Table
-            // and grid cells need to be locatable for pdf accessibility, but
-            // the introspection tags interfere with the layouting.
-            fn is_empty_frame(frame: &Frame) -> bool {
-                frame.items().all(|(_, item)| matches!(item, FrameItem::Tag(_)))
+            // Measure a rowspan which started at a previous region from where it
+            // continues in this one.
+            let rowspan_data = measurement_data.started_rowspan;
+            let disambiguator = rowspan_data.map_or(disambiguator, |r| r.disambiguator);
+            let is_being_repeated = rowspan_data
+                .map_or(self.row_state.is_being_repeated, |r| r.is_being_repeated);
+            let mut state = rowspan_data.and_then(|r| r.state.clone());
+            let mut ended = rowspan_data.is_some() && state.is_none();
+            let mut pod = pod;
+            let mut frames = vec![];
+            while !ended {
+                let step = layout_cell(
+                    cell,
+                    engine,
+                    self.cell_locator(parent, disambiguator),
+                    self.styles,
+                    pod,
+                    is_being_repeated,
+                    state.as_ref(),
+                )?;
+                frames.push(step.frame);
+                ended = step.next.is_none();
+                state = step.next;
+                pod.next();
             }
 
             // Skip the first region if one cell in it is empty. Then,
             // remeasure.
-            if let Some([first, rest @ ..]) =
-                frames.get(measurement_data.frames_in_previous_regions..)
+            if let [first, rest @ ..] = frames.as_slice()
                 && can_skip
                 && breakable
                 && is_empty_frame(first)
@@ -1354,12 +1611,7 @@ impl<'a> GridLayouter<'a> {
                 return Ok(None);
             }
 
-            // Skip frames from previous regions if applicable.
-            let mut sizes = frames
-                .iter()
-                .skip(measurement_data.frames_in_previous_regions)
-                .map(|frame| frame.height())
-                .collect::<Vec<_>>();
+            let mut sizes = frames.iter().map(|frame| frame.height()).collect::<Vec<_>>();
 
             // Don't expand this row more than the cell needs.
             // To figure out how much height the cell needs, we must first
@@ -1446,16 +1698,15 @@ impl<'a> GridLayouter<'a> {
         // would skip to a region with the same height and where the same
         // headers would be repeated.
         let height = frame.height();
-        while self.unbreakable_rows_left == 0
+        if self.unbreakable_rows_left == 0
             && !self.regions.size.y.fits(height)
             && self.may_progress_with_repeats()
         {
-            self.finish_region(engine, false)?;
-
             // Don't skip multiple regions for gutter and don't push a row.
             if self.grid.is_gutter_track(y) {
-                return Ok(());
+                return self.finish_region(engine, false);
             }
+            return self.break_before(engine);
         }
 
         self.push_row(frame, y, true);
@@ -1505,8 +1756,9 @@ impl<'a> GridLayouter<'a> {
                         self.styles,
                         pod,
                         self.row_state.is_being_repeated,
+                        None,
                     )?
-                    .into_frame();
+                    .frame;
                     let mut pos = offset;
                     if self.is_rtl {
                         // In RTL cells expand to the left, thus the position
@@ -1523,64 +1775,6 @@ impl<'a> GridLayouter<'a> {
         Ok(output)
     }
 
-    /// Layout a row spanning multiple regions.
-    fn layout_multi_row(
-        &mut self,
-        engine: &mut Engine,
-        disambiguator: usize,
-        heights: &[Abs],
-        y: usize,
-    ) -> SourceResult<Fragment> {
-        // Prepare frames.
-        let mut outputs: Vec<_> = heights
-            .iter()
-            .map(|&h| Frame::soft(Size::new(self.width, h)))
-            .collect();
-
-        // Prepare regions.
-        let size = Size::new(self.width, heights[0]);
-        let mut pod: Regions = Region::new(size, Axes::splat(true)).into();
-        pod.full = self.regions.full;
-        pod.backlog = &heights[1..];
-
-        // Layout the row.
-        let mut offset = Point::zero();
-        for (x, &rcol) in self.rcols.iter().enumerate() {
-            if let Some(cell) = self.grid.cell(x, y) {
-                // Rowspans have a separate layout step
-                if cell.rowspan.get() == 1 {
-                    let width = self.cell_spanned_width(cell, x);
-                    pod.size.x = width;
-
-                    // Push the layouted frames into the individual output frames.
-                    let locator = self.cell_locator(Axes::new(x, y), disambiguator);
-                    let fragment = layout_cell(
-                        cell,
-                        engine,
-                        locator,
-                        self.styles,
-                        pod,
-                        self.row_state.is_being_repeated,
-                    )?;
-                    for (output, frame) in outputs.iter_mut().zip(fragment) {
-                        let mut pos = offset;
-                        if self.is_rtl {
-                            // In RTL cells expand to the left, thus the
-                            // position must additionally be offset by the
-                            // cell's width.
-                            pos.x = self.width - (offset.x + width);
-                        }
-                        output.push_frame(pos, frame);
-                    }
-                }
-            }
-
-            offset.x += rcol;
-        }
-
-        Ok(Fragment::frames(outputs))
-    }
-
     /// Push a row frame into the current region.
     /// The `is_last` parameter must be `true` if this is the last frame which
     /// will be pushed for this particular row. It can be `false` for rows
@@ -1595,7 +1789,7 @@ impl<'a> GridLayouter<'a> {
         self.current.lrows.push(Row::Frame(frame, y, is_last));
     }
 
-    /// Finish rows for one region.
+    /// Finish rows for the current region.
     pub(super) fn finish_region(
         &mut self,
         engine: &mut Engine,
@@ -1657,7 +1851,7 @@ impl<'a> GridLayouter<'a> {
                 && self.current.lrows.iter().all(|row| row.index() < footer.start)
             {
                 laid_out_footer_start = Some(footer.start);
-                self.layout_footer(footer, engine, self.finished.len(), true)?;
+                self.layout_footer(footer, engine, self.region, true)?;
             }
         }
 
@@ -1682,7 +1876,7 @@ impl<'a> GridLayouter<'a> {
         let mut output = Frame::soft(size);
         let mut pos = Point::zero();
         let mut rrows = vec![];
-        let current_region = self.finished.len();
+        let current_region = self.region;
         let mut repeated_header_row_height = Abs::zero();
 
         // Place finished rows and layout fractional rows.
@@ -1719,23 +1913,11 @@ impl<'a> GridLayouter<'a> {
                     // The rowspan starts at this region, precisely at this
                     // row. In other regions, it will start at dy = 0.
                     rowspan.dy = pos.y;
-                    // When we layout the rowspan later, the full size of the
-                    // pod must be equal to the full size of the first region
-                    // it appears in.
-                    rowspan.region_full = self.regions.full;
                 }
-                let amount_missing_heights = (current_region + 1)
-                    .saturating_sub(rowspan.heights.len() + rowspan.first_region);
-
-                // Ensure the vector of heights is long enough such that the
-                // last height is the one for the current region.
-                rowspan
-                    .heights
-                    .extend(std::iter::repeat_n(Abs::zero(), amount_missing_heights));
 
                 // Ensure that, in this region, the rowspan will span at least
                 // this row.
-                *rowspan.heights.last_mut().unwrap() += height;
+                rowspan.height += height;
 
                 if is_last {
                     // Do not extend the rowspan through this row again, even
@@ -1765,22 +1947,17 @@ impl<'a> GridLayouter<'a> {
                 {
                     // Rowspan ends at this or an earlier row, so we take
                     // it from the rowspans vector and lay it out.
-                    // It's safe to pass the current region as a possible
-                    // region for the rowspan to be laid out in, even if
-                    // the rowspan's last row was at an earlier region,
-                    // because the rowspan won't have an entry for this
-                    // region in its 'heights' vector if it doesn't span
-                    // any rows in this region.
-                    //
                     // Here we don't advance the index counter ('i') because
                     // a new element we haven't checked yet in this loop
                     // will take the index of the now removed element, so
                     // we have to check the same index again in the next
                     // iteration.
-                    let rowspan = self.rowspans.remove(i);
+                    let mut rowspan = self.rowspans.remove(i);
                     self.layout_rowspan(
-                        rowspan,
-                        Some((&mut output, repeated_header_row_height)),
+                        &mut rowspan,
+                        &mut output,
+                        repeated_header_row_height,
+                        true,
                         engine,
                     )?;
                 } else {
@@ -1793,72 +1970,63 @@ impl<'a> GridLayouter<'a> {
             pos.y += height;
         }
 
+        // Layout the parts of all other rowspans in this region, in the order in
+        // which they end. In the last region, there are only two possibilities
+        // for rowspans not yet laid out:
+        // 1. The rowspan was fully empty and only spanned fully empty auto
+        // rows, which were all prevented from being laid out. Those rowspans
+        // are ignored by 'layout_rowspan', and are not of any concern.
+        //
+        // 2. The rowspan's last row was an auto row which was not laid out, and
+        // no other rows were laid out after it.
+        let mut rowspans = std::mem::take(&mut self.rowspans);
+        rowspans.sort_by_key(|rowspan| rowspan.y + rowspan.rowspan);
+        for rowspan in &mut rowspans {
+            self.layout_rowspan(
+                rowspan,
+                &mut output,
+                repeated_header_row_height,
+                last,
+                engine,
+            )?;
+        }
+        self.rowspans = rowspans;
+
         self.finish_region_internal(
             output,
             rrows,
             FinishedHeaderRowInfo {
                 repeated_amount: self.current.repeated_header_rows,
                 last_repeated_header_end: self.current.last_repeated_header_end,
-                repeated_height: repeated_header_row_height,
             },
+            last,
         );
-
-        if !last {
-            self.current.repeated_header_rows = 0;
-            self.current.last_repeated_header_end = 0;
-            self.current.repeating_header_height = Abs::zero();
-            self.current.repeating_header_heights.clear();
-
-            let disambiguator = self.finished.len();
-            if let Some(footer) =
-                self.grid.footer.as_ref().and_then(Repeatable::as_repeated)
-            {
-                self.prepare_footer(footer, engine, disambiguator)?;
-            }
-
-            // Ensure rows don't try to overrun the footer.
-            // Note that header layout will only subtract this again if it has
-            // to skip regions to fit headers, so there is no risk of
-            // subtracting this twice.
-            self.regions.size.y -= self.current.footer_height;
-            self.current.initial_after_repeats = self.regions.size.y;
-
-            if !self.repeating_headers.is_empty() || !self.pending_headers.is_empty() {
-                // Add headers to the new region.
-                self.layout_active_headers(engine)?;
-            }
-        }
 
         Ok(())
     }
 
-    /// Advances to the next region, registering the finished output and
-    /// resolved rows for the current region in the appropriate vectors.
+    /// Registers the finished output and resolved rows for the current region.
     pub(super) fn finish_region_internal(
         &mut self,
-        output: Frame,
-        resolved_rows: Vec<RowPiece>,
-        header_row_info: FinishedHeaderRowInfo,
+        frame: Frame,
+        rows: Vec<RowPiece>,
+        header_rows: FinishedHeaderRowInfo,
+        last: bool,
     ) {
-        self.finished.push(output);
-        self.rrows.push(resolved_rows);
-        self.regions.next();
-        self.current.initial = self.regions.size;
-
-        // Repeats haven't been laid out yet, so in the meantime, this will
-        // represent the initial height after repeats laid out so far, and will
-        // be gradually updated when preparing footers and repeating headers.
-        self.current.initial_after_repeats = self.current.initial.y;
-
-        self.current.could_progress_at_top = self.regions.may_progress();
-
-        if !self.grid.headers.is_empty() {
-            self.finished_header_rows.push(header_row_info);
-        }
-
         // Ensure orphan prevention is handled before resolving rows.
         debug_assert!(self.current.lrows_orphan_snapshot.is_none());
+
+        self.finished = Some(FinishedRegion { frame, rows, header_rows, last });
     }
+}
+
+/// Whether a frame is empty.
+///
+/// HACK: Also consider frames empty if they only contain tags. Table and grid
+/// cells need to be locatable for pdf accessibility, but the introspection tags
+/// interfere with the layouting.
+pub(crate) fn is_empty_frame(frame: &Frame) -> bool {
+    frame.items().all(|(_, item)| matches!(item, FrameItem::Tag(_)))
 }
 
 /// Turn an iterator of extents into an iterator of offsets before, in between,
