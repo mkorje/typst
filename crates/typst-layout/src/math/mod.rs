@@ -19,7 +19,8 @@ use typst_library::foundations::{NativeElement, Packed, Resolve, Style, StyleCha
 use typst_library::introspection::{Counter, Locator};
 use typst_library::layout::{
     Abs, AlignElem, Axes, BlockElem, Em, FixedAlignment, Fragment, Frame, InlineItem,
-    OuterHAlignment, Point, Region, Regions, Size, SpecificAlignment, VAlignment,
+    MultiState, MultiStep, OuterHAlignment, Point, Region, Regions, Size,
+    SpecificAlignment, VAlignment,
 };
 use typst_library::math::ir::{
     BoxItem, ExternalItem, MathComponent, MathItem, MathKind, MathProperties, MathmlItem,
@@ -45,6 +46,7 @@ use self::run::{MathFragmentsExt, MathRun, MathRunFrameBuilder, layout_multiline
 use self::scripts::{layout_primes, layout_scripts};
 use self::table::layout_table;
 use self::text::{layout_glyph, layout_number, layout_text};
+use crate::flow::layout_upfront;
 
 /// Layout an inline equation (in a paragraph).
 #[typst_macros::time(span = elem.span())]
@@ -104,6 +106,20 @@ pub fn layout_equation_inline(
 /// Layout a block-level equation (in a flow).
 #[typst_macros::time(span = elem.span())]
 pub fn layout_equation_block(
+    elem: &Packed<EquationElem>,
+    engine: &mut Engine,
+    locator: Locator,
+    styles: StyleChain,
+    regions: Regions,
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep> {
+    layout_upfront(regions, state, |regions| {
+        layout_equation_regions(elem, engine, locator, styles, regions)
+    })
+}
+
+/// Layout a block-level equation into all regions.
+fn layout_equation_regions(
     elem: &Packed<EquationElem>,
     engine: &mut Engine,
     locator: Locator,

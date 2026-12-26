@@ -419,24 +419,20 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         }
 
         // Lay out the block.
-        let (frame, spill) =
-            multi.layout(self.composer.engine, self.composer.cx, index, pod)?;
-        if frame.is_empty()
-            && spill.as_ref().is_some_and(|s| s.exist_non_empty_frame)
-            && self.regions.may_progress()
-        {
+        let step = multi.layout(self.composer.engine, self.composer.cx, pod, None)?;
+        if step.frame.is_empty() && step.orphan && self.regions.may_progress() {
             // If the first frame is empty, but there are non-empty frames in
             // the spill, the whole child should be put in the next region to
             // avoid any invisible orphans at the end of this region.
             return Err(Stop::Finish(Finish::Soft));
         }
 
-        self.frame(frame, multi.align, multi.sticky, true)?;
+        self.frame(step.frame, multi.align, multi.sticky, true)?;
 
         // If the block didn't fully fit into the current region, save it into
         // the `spill` and finish the region.
-        if let Some(spill) = spill {
-            self.composer.work.spill = Some(spill);
+        if let Some(state) = step.next {
+            self.composer.work.spill = Some(MultiSpill { index, state });
             self.composer.work.advance();
             return Err(Stop::Finish(Finish::Soft));
         }
@@ -461,17 +457,30 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         }
 
         // Lay out the spilled remains.
-        let Child::Multi(multi) = &self.composer.cx.children[spill.index] else {
+        let index = spill.index;
+        let Child::Multi(multi) = &self.composer.cx.children[index] else {
             unreachable!("child is not a breakable block");
         };
-        let (frame, spill) =
-            spill.layout(self.composer.engine, self.composer.cx, multi, pod)?;
-        self.frame(frame, multi.align, false, true)?;
+        let step = multi.layout(
+            self.composer.engine,
+            self.composer.cx,
+            pod,
+            Some(&spill.state),
+        )?;
+
+        // If nothing of the block ends up in this region, it moves on as a
+        // whole, without leaving its decoration behind.
+        if step.vacant && step.next.is_some() && self.regions.may_progress() {
+            self.composer.work.spill = Some(spill);
+            return Err(Stop::Finish(Finish::Soft));
+        }
+
+        self.frame(step.frame, multi.align, false, true)?;
 
         // If there's still more, save it into the `spill` and finish the
         // region.
-        if let Some(spill) = spill {
-            self.composer.work.spill = Some(spill);
+        if let Some(state) = step.next {
+            self.composer.work.spill = Some(MultiSpill { index, state });
             return Err(Stop::Finish(Finish::Soft));
         }
 

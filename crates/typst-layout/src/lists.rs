@@ -5,7 +5,8 @@ use typst_library::engine::Engine;
 use typst_library::foundations::{Content, Context, Depth, Packed, Resolve, StyleChain};
 use typst_library::introspection::Locator;
 use typst_library::layout::{
-    Abs, Axes, Dir, Fragment, Frame, FrameItem, Length, Point, Region, Regions, Size,
+    Abs, Axes, Dir, Fragment, Frame, FrameItem, Length, MultiState, MultiStep, Point,
+    Region, Regions, Size,
 };
 use typst_library::model::{
     EnumElem, ListElem, Numbering, ParElem, ParbreakElem, PdfMarkerTag,
@@ -13,6 +14,7 @@ use typst_library::model::{
 use typst_library::text::TextElem;
 use typst_syntax::Span;
 
+use crate::flow::layout_upfront;
 use crate::stack::{StackLayoutChild, layout_stack_internal};
 
 /// Layout the list.
@@ -23,7 +25,8 @@ pub fn layout_list(
     locator: Locator,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment> {
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep> {
     let indent = elem.indent.get(styles);
     let body_indent = elem.body_indent.get(styles);
     let tight = elem.tight.get(styles);
@@ -72,7 +75,9 @@ pub fn layout_list(
         styles,
     );
 
-    layout_items(layouter, items, engine, locator, styles, regions)
+    layout_upfront(regions, state, |regions| {
+        layout_items(layouter, items, engine, locator, styles, regions)
+    })
 }
 
 /// Layout the enumeration.
@@ -83,7 +88,8 @@ pub fn layout_enum(
     locator: Locator,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment> {
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep> {
     let numbering = elem.numbering.get_ref(styles);
     let reversed = elem.reversed.get(styles);
     let indent = elem.indent.get(styles);
@@ -167,7 +173,9 @@ pub fn layout_enum(
         styles,
     );
 
-    layout_items(layouter, items, engine, locator, styles, regions)
+    layout_upfront(regions, state, |regions| {
+        layout_items(layouter, items, engine, locator, styles, regions)
+    })
 }
 
 /// Structure with the content for each list item.

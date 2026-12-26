@@ -1,6 +1,4 @@
-use std::cell::{LazyCell, RefCell};
-use std::fmt::{self, Debug, Formatter};
-use std::hash::Hash;
+use std::cell::LazyCell;
 
 use comemo::{Track, Tracked, TrackedMut};
 use typst_library::diag::{SourceResult, bail, warning};
@@ -11,8 +9,8 @@ use typst_library::introspection::{
 };
 use typst_library::layout::{
     Abs, AlignElem, Alignment, Axes, BlockElem, ColbreakElem, FixedAlignment, FlushElem,
-    Fr, Fragment, Frame, FrameParent, Inherit, PagebreakElem, PlaceElem, PlacementScope,
-    Ratio, Region, Regions, Rel, Size, Sizing, Spacing, VElem,
+    Fr, Frame, FrameParent, Inherit, PagebreakElem, PlaceElem, PlacementScope, Ratio,
+    Region, Regions, Rel, Size, Sizing, Spacing, VElem,
 };
 use typst_library::model::ParElem;
 use typst_library::routines::Pair;
@@ -20,7 +18,9 @@ use typst_library::text::TextElem;
 use typst_library::{Library, World};
 use typst_utils::{LazyHash, Protected, SliceExt};
 
-use super::{FlowCx, FlowMode, layout_multi_block, layout_single_block};
+use super::{
+    BlockState, BlockStep, FlowCx, FlowMode, layout_multi_block, layout_single_block,
+};
 use crate::inline::ParSituation;
 use crate::modifiers::layout_and_modify;
 
@@ -273,7 +273,6 @@ impl<'a> Collector<'a, '_, '_> {
                 elem,
                 styles,
                 locator,
-                cell: CachedCell::new(),
             })));
         } else {
             self.output.push(Child::Multi(Box::new(MultiChild {
@@ -283,7 +282,6 @@ impl<'a> Collector<'a, '_, '_> {
                 elem,
                 styles,
                 locator,
-                cell: CachedCell::new(),
             })));
         }
 
@@ -341,7 +339,6 @@ impl<'a> Collector<'a, '_, '_> {
             styles,
             locator,
             alignment,
-            cell: CachedCell::new(),
         })));
 
         Ok(())
@@ -403,7 +400,6 @@ pub struct SingleChild {
     elem: Packed<BlockElem>,
     styles: Styles,
     locator: u128,
-    cell: CachedCell<SourceResult<Frame>>,
 }
 
 impl SingleChild {
@@ -412,24 +408,22 @@ impl SingleChild {
         &self,
         engine: &mut Engine,
         cx: &FlowCx,
-        region: Region,
+        mut region: Region,
     ) -> SourceResult<Frame> {
-        self.cell.get_or_init(region, |mut region| {
-            // Vertical expansion is only kept if this block is the only child.
-            region.expand.y &= self.alone;
-            layout_single_impl(
-                engine.world,
-                engine.library,
-                engine.introspector.into_raw(),
-                engine.traced,
-                TrackedMut::reborrow_mut(&mut engine.sink),
-                engine.route.track(),
-                &self.elem,
-                cx.locator.with_local(self.locator).track(),
-                cx.styles.chain(&self.styles),
-                region,
-            )
-        })
+        // Vertical expansion is only kept if this block is the only child.
+        region.expand.y &= self.alone;
+        layout_single_impl(
+            engine.world,
+            engine.library,
+            engine.introspector.into_raw(),
+            engine.traced,
+            TrackedMut::reborrow_mut(&mut engine.sink),
+            engine.route.track(),
+            &self.elem,
+            cx.locator.with_local(self.locator).track(),
+            cx.styles.chain(&self.styles),
+            region,
+        )
     }
 }
 
@@ -474,69 +468,37 @@ pub struct MultiChild {
     elem: Packed<BlockElem>,
     styles: Styles,
     locator: u128,
-    cell: CachedCell<SourceResult<Fragment>>,
 }
 
 impl MultiChild {
-    /// Build the child's frames given regions.
+    /// Build the child's frame for one region, continuing from the `state` it
+    /// returned for the previous one, if any.
     pub fn layout(
         &self,
         engine: &mut Engine,
         cx: &FlowCx,
-        index: usize,
-        regions: Regions,
-    ) -> SourceResult<(Frame, Option<MultiSpill>)> {
-        let fragment = self.layout_full(engine, cx, regions)?;
-        let exist_non_empty_frame = fragment.iter().any(|f| !f.is_empty());
-
-        // Extract the first frame.
-        let mut frames = fragment.into_iter();
-        let frame = frames.next().unwrap();
-
-        // If there's more, return a `spill`.
-        let mut spill = None;
-        if frames.next().is_some() {
-            spill = Some(MultiSpill {
-                exist_non_empty_frame,
-                index,
-                full: regions.full,
-                first: regions.size.y,
-                backlog: vec![],
-                min_backlog_len: regions.backlog.len(),
-            });
-        }
-
-        Ok((frame, spill))
-    }
-
-    /// The shared internal implementation of [`Self::layout`] and
-    /// [`MultiSpill::layout`].
-    fn layout_full(
-        &self,
-        engine: &mut Engine,
-        cx: &FlowCx,
-        regions: Regions,
-    ) -> SourceResult<Fragment> {
-        self.cell.get_or_init(regions, |mut regions| {
-            // Vertical expansion is only kept if this block is the only child.
-            regions.expand.y &= self.alone;
-            layout_multi_impl(
-                engine.world,
-                engine.library,
-                engine.introspector.into_raw(),
-                engine.traced,
-                TrackedMut::reborrow_mut(&mut engine.sink),
-                engine.route.track(),
-                &self.elem,
-                cx.locator.with_local(self.locator).track(),
-                cx.styles.chain(&self.styles),
-                regions,
-            )
-        })
+        mut regions: Regions,
+        state: Option<&BlockState>,
+    ) -> SourceResult<BlockStep> {
+        // Vertical expansion is only kept if this block is the only child.
+        regions.expand.y &= self.alone;
+        layout_multi_impl(
+            engine.world,
+            engine.library,
+            engine.introspector.into_raw(),
+            engine.traced,
+            TrackedMut::reborrow_mut(&mut engine.sink),
+            engine.route.track(),
+            &self.elem,
+            cx.locator.with_local(self.locator).track(),
+            cx.styles.chain(&self.styles),
+            regions,
+            state,
+        )
     }
 }
 
-/// The cached, internal implementation of [`MultiChild::layout_full`].
+/// The cached, internal implementation of [`MultiChild::layout`].
 #[comemo::memoize]
 #[expect(clippy::too_many_arguments)]
 fn layout_multi_impl(
@@ -550,7 +512,8 @@ fn layout_multi_impl(
     locator: Tracked<Locator>,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment> {
+    state: Option<&BlockState>,
+) -> SourceResult<BlockStep> {
     let introspector = Protected::from_raw(introspector);
     let link = LocatorLink::new(locator);
     let locator = Locator::link(&link);
@@ -564,83 +527,18 @@ fn layout_multi_impl(
     };
 
     layout_and_modify(styles, |styles| {
-        layout_multi_block(elem, &mut engine, locator, styles, regions)
+        layout_multi_block(elem, &mut engine, locator, styles, regions, state)
     })
 }
 
 /// The spilled remains of a `MultiChild` that broke across two regions.
-#[derive(Debug, Clone)]
+#[derive(Clone, Hash)]
 pub struct MultiSpill {
-    pub(super) exist_non_empty_frame: bool,
     /// The index of the child.
-    pub(super) index: usize,
-    first: Abs,
-    full: Abs,
-    backlog: Vec<Abs>,
-    min_backlog_len: usize,
-}
-
-impl MultiSpill {
-    /// Build the spill's frames given regions. The `multi` must be the child
-    /// that spilled.
-    pub fn layout(
-        mut self,
-        engine: &mut Engine,
-        cx: &FlowCx,
-        multi: &MultiChild,
-        regions: Regions,
-    ) -> SourceResult<(Frame, Option<Self>)> {
-        // The first region becomes unchangeable and committed to our backlog.
-        self.backlog.push(regions.size.y);
-
-        // The remaining regions are ephemeral and may be replaced.
-        let mut backlog: Vec<_> =
-            self.backlog.iter().chain(regions.backlog).copied().collect();
-
-        // Remove unnecessary backlog items to prevent it from growing
-        // unnecessarily, changing the region's hash.
-        while backlog.len() > self.min_backlog_len
-            && backlog.last().copied() == regions.last
-        {
-            backlog.pop();
-        }
-
-        // Build the pod with the merged regions.
-        let pod = Regions {
-            size: Size::new(regions.size.x, self.first),
-            expand: regions.expand,
-            full: self.full,
-            backlog: &backlog,
-            last: regions.last,
-        };
-
-        // Extract the not-yet-processed frames.
-        let mut frames = multi
-            .layout_full(engine, cx, pod)?
-            .into_iter()
-            .skip(self.backlog.len());
-
-        // Ensure that the backlog never shrinks, so that unwrapping below is at
-        // least fairly safe. Note that the whole region juggling here is
-        // fundamentally not ideal: It is a compatibility layer between the old
-        // (all regions provided upfront) & new (each region provided on-demand,
-        // like an iterator) layout model. This approach is not 100% correct, as
-        // in the old model later regions could have an effect on earlier
-        // frames, but it's the best we can do for now, until the multi
-        // layouters are refactored to the new model.
-        self.min_backlog_len = self.min_backlog_len.max(backlog.len());
-
-        // Save the first frame.
-        let frame = frames.next().unwrap();
-
-        // If there's more, return a `spill`.
-        let mut spill = None;
-        if frames.next().is_some() {
-            spill = Some(self);
-        }
-
-        Ok((frame, spill))
-    }
+    pub index: usize,
+    /// Where the child continues. This only says how far its layout got, so
+    /// that continuing with any regions neither loses nor duplicates content.
+    pub state: BlockState,
 }
 
 /// A child that encapsulates a prepared placed element.
@@ -656,7 +554,6 @@ pub struct PlacedChild {
     styles: Styles,
     locator: u128,
     alignment: Smart<Alignment>,
-    cell: CachedCell<SourceResult<Frame>>,
 }
 
 impl PlacedChild {
@@ -667,83 +564,33 @@ impl PlacedChild {
         cx: &FlowCx,
         base: Size,
     ) -> SourceResult<Frame> {
-        self.cell.get_or_init(base, |base| {
-            let align = self.alignment.unwrap_or_else(|| Alignment::CENTER);
-            let aligned = AlignElem::alignment.set(align).wrap();
-            let styles = cx.styles.chain(&self.styles);
-            let styles = styles.chain(&aligned);
+        let align = self.alignment.unwrap_or_else(|| Alignment::CENTER);
+        let aligned = AlignElem::alignment.set(align).wrap();
+        let styles = cx.styles.chain(&self.styles);
+        let styles = styles.chain(&aligned);
 
-            let mut frame = layout_and_modify(styles, |styles| {
-                crate::layout_frame(
-                    engine,
-                    &self.elem.body,
-                    cx.locator.with_local(self.locator),
-                    styles,
-                    Region::new(base, Axes::splat(false)),
-                )
-            })?;
+        let mut frame = layout_and_modify(styles, |styles| {
+            crate::layout_frame(
+                engine,
+                &self.elem.body,
+                cx.locator.with_local(self.locator),
+                styles,
+                Region::new(base, Axes::splat(false)),
+            )
+        })?;
 
-            if self.float {
-                frame.set_parent(FrameParent::new(
-                    self.elem.location().unwrap(),
-                    Inherit::Yes,
-                ));
-            }
+        if self.float {
+            frame.set_parent(FrameParent::new(
+                self.elem.location().unwrap(),
+                Inherit::Yes,
+            ));
+        }
 
-            Ok(frame)
-        })
+        Ok(frame)
     }
 
     /// The element's location.
     pub fn location(&self) -> Location {
         self.elem.location().unwrap()
-    }
-}
-
-/// Wraps a parameterized computation and caches its latest output.
-///
-/// - When the computation is performed multiple times consecutively with the
-///   same argument, reuses the cache.
-/// - When the argument changes, the new output is cached.
-#[derive(Clone)]
-struct CachedCell<T>(RefCell<Option<(u128, T)>>);
-
-impl<T> CachedCell<T> {
-    /// Create an empty cached cell.
-    fn new() -> Self {
-        Self(RefCell::new(None))
-    }
-
-    /// Perform the computation `f` with caching.
-    fn get_or_init<F, I>(&self, input: I, f: F) -> T
-    where
-        I: Hash,
-        T: Clone,
-        F: FnOnce(I) -> T,
-    {
-        let input_hash = typst_utils::hash128(&input);
-
-        let mut slot = self.0.borrow_mut();
-        if let Some((hash, output)) = &*slot
-            && *hash == input_hash
-        {
-            return output.clone();
-        }
-
-        let output = f(input);
-        *slot = Some((input_hash, output.clone()));
-        output
-    }
-}
-
-impl<T> Default for CachedCell<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T> Debug for CachedCell<T> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.pad("CachedCell(..)")
     }
 }

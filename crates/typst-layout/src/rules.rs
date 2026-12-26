@@ -12,9 +12,9 @@ use typst_library::introspection::{Counter, Locator, LocatorLink};
 use typst_library::layout::{
     Abs, AlignElem, Alignment, Axes, BlockBody, BlockElem, BoxElem, Celled, ColumnsElem,
     Em, FixedAlignment, Fr, GridCell, GridChild, GridElem, GridItem, HAlignment, HElem,
-    HideElem, InlineElem, LayoutElem, Length, MoveElem, OuterVAlignment, PadElem,
-    PageElem, PlaceElem, PlacementScope, Ratio, Region, Rel, RepeatElem, RotateElem,
-    ScaleElem, Sides, Size, Sizing, SkewElem, Spacing, StackChild, StackElem,
+    HideElem, InlineElem, LayoutElem, Length, MoveElem, MultiState, OuterVAlignment,
+    PadElem, PageElem, PlaceElem, PlacementScope, Ratio, Region, Rel, RepeatElem,
+    RotateElem, ScaleElem, Sides, Size, Sizing, SkewElem, Spacing, StackChild, StackElem,
     TrackSizings, VAlignment, VElem,
 };
 use typst_library::math::EquationElem;
@@ -1154,18 +1154,29 @@ const HIDE_RULE: ShowFn<HideElem> =
 const LAYOUT_RULE: ShowFn<LayoutElem> = |elem, _, _| {
     Ok(BlockElem::multi_layouter(
         elem.clone(),
-        |elem, engine, locator, styles, regions| {
+        |elem, engine, locator, styles, regions, state| {
+            let state = state.map(MultiState::get::<(Content, MultiState)>);
+
             // Gets the current region's base size, which will be the size of the
             // outer container, or of the page if there is no such container.
             let Size { x, y } = regions.base();
             let loc = elem.location().unwrap();
             let context = Context::new(Some(loc), Some(styles));
             let size = dict! { "width" => x, "height" => y };
-            let result = elem
-                .func
-                .call::<Value>(engine, context.track(), [size], elem.span())?
-                .display();
-            crate::flow::layout_fragment(engine, &result, locator, styles, regions)
+            let result = match state {
+                Some((result, _)) => result.clone(),
+                None => elem
+                    .func
+                    .call::<Value>(engine, context.track(), [size], elem.span())?
+                    .display(),
+            };
+
+            let state = state.map(|(_, state)| state);
+            let mut step = crate::flow::layout_fragment_step(
+                engine, &result, locator, styles, regions, state,
+            )?;
+            step.next = step.next.map(|next| MultiState::new((result, next)));
+            Ok(step)
         },
     )
     .pack())

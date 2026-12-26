@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
 
@@ -192,7 +193,7 @@ pub struct Composer<'a, 'x, 'y> {
     // footnotes otherwise). For floats, we revisit them anyway, so it's okay to
     // use `work.floats` directly. This is not super clean; probably there's a
     // better way.
-    footnote_spill: Option<std::vec::IntoIter<Frame>>,
+    footnote_spill: Option<VecDeque<Frame>>,
     footnote_queue: Vec<Packed<FootnoteElem>>,
 }
 
@@ -677,8 +678,8 @@ impl Composer<'_, '_, '_> {
         let exist_non_empty_frame = frames.iter().any(|f| !f.is_empty());
 
         // Extract the first frame.
-        let mut iter = frames.into_iter();
-        let first = iter.next().unwrap();
+        let mut frames = VecDeque::from(frames);
+        let first = frames.pop_front().unwrap();
         let note_need = self.config.footnote.gap + first.height();
 
         // If the first frame is empty, then none of its content fit. If
@@ -732,8 +733,8 @@ impl Composer<'_, '_, '_> {
         regions.size.y -= note_need;
 
         // Save the spill.
-        if !iter.as_slice().is_empty() {
-            self.footnote_spill = Some(iter);
+        if !frames.is_empty() {
+            self.footnote_spill = Some(frames);
         }
 
         // Lay out nested footnotes.
@@ -762,7 +763,7 @@ impl Composer<'_, '_, '_> {
     /// Handles spillover from a footnote.
     fn footnote_spill(
         &mut self,
-        mut iter: std::vec::IntoIter<Frame>,
+        mut frames: VecDeque<Frame>,
         base: Size,
     ) -> SourceResult<()> {
         let area = &mut self.column_insertions;
@@ -772,12 +773,12 @@ impl Composer<'_, '_, '_> {
         area.push_footnote_separator(self.config, separator);
 
         // Save the footnote's frame.
-        let frame = iter.next().unwrap();
+        let frame = frames.pop_front().unwrap();
         area.push_footnote(self.config, frame);
 
         // Save the spill.
-        if !iter.as_slice().is_empty() {
-            self.footnote_spill = Some(iter);
+        if !frames.is_empty() {
+            self.footnote_spill = Some(frames);
         }
 
         Ok(())
@@ -786,7 +787,7 @@ impl Composer<'_, '_, '_> {
     /// Checks whether an insertion was already processed and doesn't need to be
     /// handled again.
     fn skipped(&self, loc: Location) -> bool {
-        self.work.skips.contains(&loc)
+        self.work.skips.binary_search(&loc.into()).is_ok()
             || self.page_insertions.skips.contains(&loc)
             || self.column_insertions.skips.contains(&loc)
     }

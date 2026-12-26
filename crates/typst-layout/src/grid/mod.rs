@@ -11,7 +11,8 @@ use typst_library::foundations::{Content, NativeElement, Packed, StyleChain};
 use typst_library::introspection::{Location, Locator, SplitLocator, Tag, TagFlags};
 use typst_library::layout::grid::resolve::Cell;
 use typst_library::layout::{
-    Fragment, FrameItem, FrameParent, GridCell, GridElem, Inherit, Point, Regions,
+    Fragment, FrameItem, FrameParent, GridCell, GridElem, Inherit, MultiState, MultiStep,
+    Point, Regions,
 };
 use typst_library::model::{TableCell, TableElem};
 
@@ -20,6 +21,7 @@ use self::lines::{
     LineSegment, generate_line_segments, hline_stroke_at_column, vline_stroke_at_row,
 };
 use self::rowspans::{Rowspan, UnbreakableRowGroup};
+use crate::flow::layout_upfront;
 
 /// Layout the cell into the given regions.
 ///
@@ -103,9 +105,12 @@ pub fn layout_grid(
     locator: Locator,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment> {
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep> {
     let grid = elem.grid.as_ref().unwrap();
-    GridLayouter::new(grid, regions, locator, styles, elem.span()).layout(engine)
+    layout_upfront(regions, state, |regions| {
+        GridLayouter::new(grid, regions, locator, styles, elem.span()).layout(engine)
+    })
 }
 
 /// Layout the table.
@@ -116,7 +121,10 @@ pub fn layout_table(
     locator: Locator,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment> {
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep> {
     let grid = elem.grid.as_ref().unwrap();
-    GridLayouter::new(grid, regions, locator, styles, elem.span()).layout(engine)
+    layout_upfront(regions, state, |regions| {
+        GridLayouter::new(grid, regions, locator, styles, elem.span()).layout(engine)
+    })
 }

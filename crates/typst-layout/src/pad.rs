@@ -3,10 +3,10 @@ use typst_library::engine::Engine;
 use typst_library::foundations::{Packed, StyleChain};
 use typst_library::introspection::Locator;
 use typst_library::layout::{
-    Abs, Fragment, Frame, PadElem, Point, Regions, Rel, Sides, Size,
+    Abs, Frame, MultiState, MultiStep, PadElem, Point, Regions, Rel, Sides, Size,
 };
 
-/// Layout the padded content.
+/// Layout the padded content, one region at a time.
 #[typst_macros::time(span = elem.span())]
 pub fn layout_pad(
     elem: &Packed<PadElem>,
@@ -14,7 +14,8 @@ pub fn layout_pad(
     locator: Locator,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment> {
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep> {
     let padding = Sides::new(
         elem.left.resolve(styles),
         elem.top.resolve(styles),
@@ -26,13 +27,11 @@ pub fn layout_pad(
     let pod = regions.map(&mut backlog, |size| shrink(size, &padding));
 
     // Layout child into padded regions.
-    let mut fragment = crate::layout_fragment(engine, &elem.body, locator, styles, pod)?;
+    let mut step =
+        crate::layout_fragment_step(engine, &elem.body, locator, styles, pod, state)?;
+    grow(&mut step.frame, &padding);
 
-    for frame in &mut fragment {
-        grow(frame, &padding);
-    }
-
-    Ok(fragment)
+    Ok(step)
 }
 
 /// Shrink a region size by an inset relative to the size itself.

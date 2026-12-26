@@ -6,12 +6,13 @@ use typst_library::engine::Engine;
 use typst_library::foundations::{Packed, Resolve, StyleChain};
 use typst_library::introspection::Locator;
 use typst_library::layout::{
-    Abs, Axes, BlockBody, BlockElem, Fragment, Frame, FrameKind, Region, Regions, Rel,
-    Sides, Size, Sizing,
+    Abs, Axes, BlockBody, BlockElem, Frame, FrameKind, MultiState, MultiStep, Region,
+    Regions, Rel, Sides, Size, Sizing,
 };
 use typst_library::visualize::Stroke;
 use typst_utils::Numeric;
 
+use crate::modifiers::{FrameModifiers, FrameModify};
 use crate::shapes::{clip_rect, fill_and_stroke};
 
 /// Lay this out as an unbreakable block.
@@ -54,7 +55,7 @@ pub fn layout_single_block(
         Some(BlockBody::MultiLayouter(callback)) => {
             let expand = (pod.expand | region.expand) & pod.size.map(Abs::is_finite);
             let pod = Region { expand, ..pod };
-            callback.call(engine, locator, styles, pod.into())?.into_frame()
+            callback.call(engine, locator, styles, pod.into(), None)?.frame
         }
     };
 
@@ -102,7 +103,10 @@ pub fn layout_single_block(
     Ok(frame)
 }
 
-/// Lay this out as a breakable block.
+/// Lay this out as a breakable block, one region at a time.
+///
+/// The `regions` contain the current region followed by predictions of the
+/// upcoming ones. The `state` is the one returned for the previous region.
 #[typst_macros::time(name = "block", span = elem.span())]
 pub fn layout_multi_block(
     elem: &Packed<BlockElem>,
@@ -110,7 +114,8 @@ pub fn layout_multi_block(
     locator: Locator,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment> {
+    state: Option<&BlockState>,
+) -> SourceResult<BlockStep> {
     // Fetch sizing properties.
     let width = elem.width.get(styles);
     let height = elem.height.get(styles);
@@ -119,60 +124,51 @@ pub fn layout_multi_block(
     // Allocate a small vector for backlogs.
     let mut buf = SmallVec::<[Abs; 2]>::new();
 
-    // Build the pod regions.
-    let pod = breakable_pod(&width.into(), &height, &inset, styles, regions, &mut buf);
+    // Resolve a fixed height to a concrete size, or take what remains of it
+    // after the previous regions.
+    let fixed = match (state, height) {
+        (Some(state), _) => state.fixed,
+        (None, Sizing::Rel(rel)) => {
+            Some(rel.resolve(styles).relative_to(regions.base().y))
+        }
+        (None, _) => None,
+    };
 
-    // Layout the body.
+    // Build the pod regions.
+    let height = fixed.map_or(height, |fixed| Sizing::Rel(fixed.into()));
+    let mut pod =
+        breakable_pod(&width.into(), &height, &inset, styles, regions, &mut buf);
+
+    // The base height of all regions after the first is their own height.
+    if state.is_some() {
+        pod.full = pod.size.y;
+    }
+
+    // Lays out one region of the body.
     let body = elem.body.get_ref(styles);
-    let mut fragment = match body {
+    let step = |engine: &mut Engine, pod: Regions, state: Option<&MultiState>| match body
+    {
         // If we have no body, just create one frame plus one per backlog
         // region. We create them zero-sized; if necessary, their size will
         // be adjusted below.
         None => {
-            let mut frames = vec![];
-            frames.push(Frame::hard(Size::zero()));
-            if pod.expand.y {
-                let mut iter = pod;
-                while !iter.backlog.is_empty() {
-                    frames.push(Frame::hard(Size::zero()));
-                    iter.next();
-                }
-            }
-            Fragment::frames(frames)
+            let more = pod.expand.y && !pod.backlog.is_empty();
+            let next = more.then(|| MultiState::new(()));
+            Ok(MultiStep { frame: Frame::hard(Size::zero()), next })
         }
 
         // If we have content as our body, just layout it.
         Some(BlockBody::Content(body)) => {
-            let mut fragment =
-                crate::layout_fragment(engine, body, locator.relayout(), styles, pod)?;
-
-            // If the body is automatically sized and produced more than one
-            // fragment, ensure that the width was consistent across all
-            // regions. If it wasn't, we need to relayout with expansion.
-            if !pod.expand.x
-                && fragment
-                    .as_slice()
-                    .windows(2)
-                    .any(|w| !w[0].width().approx_eq(w[1].width()))
-            {
-                let max_width =
-                    fragment.iter().map(|frame| frame.width()).max().unwrap_or_default();
-                let pod = Regions {
-                    size: Size::new(max_width, pod.size.y),
-                    expand: Axes::new(true, pod.expand.y),
-                    ..pod
-                };
-                fragment = crate::layout_fragment(engine, body, locator, styles, pod)?;
-            }
-
-            fragment
+            let locator = locator.relayout();
+            crate::layout_fragment_step(engine, body, locator, styles, pod, state)
         }
 
         // If we have a child that wants to layout with just access to the
         // base region, give it that.
         Some(BlockBody::SingleLayouter(callback)) => {
             let pod = Region::new(pod.base(), pod.expand);
-            callback.call(engine, locator, styles, pod).map(Fragment::frame)?
+            let frame = callback.call(engine, locator.relayout(), styles, pod)?;
+            Ok(MultiStep { frame, next: None })
         }
 
         // If we have a child that wants to layout with full region access,
@@ -184,12 +180,46 @@ pub fn layout_multi_block(
         Some(BlockBody::MultiLayouter(callback)) => {
             let expand = (pod.expand | regions.expand) & pod.size.map(Abs::is_finite);
             let pod = Regions { expand, ..pod };
-            callback.call(engine, locator, styles, pod)?
+            callback.call(engine, locator.relayout(), styles, pod, state)
         }
     };
 
+    // Layout the body.
+    let mut consistent_width = state.and_then(|state| state.width);
+    if let Some(width) = consistent_width {
+        pod.size.x = width;
+        pod.expand.x = true;
+    }
+    let (mut result, mut sink) =
+        engine.isolate(|engine| step(engine, pod, state.map(|state| &state.body)));
+
+    // If the body is automatically sized and continues in another region, its
+    // width must be consistent across all regions: that of its widest content,
+    // which we measure in a region of infinite height. If the frame has another
+    // width, we need to relayout with expansion.
+    if state.is_none()
+        && !pod.expand.x
+        && matches!(body, Some(BlockBody::Content(_)))
+        && let Ok(MultiStep { frame, next: Some(_) }) = &result
+    {
+        let infinite = Region::new(Size::new(pod.size.x, Abs::inf()), Axes::splat(false));
+        let infinite = Regions { full: pod.full, ..infinite.into() };
+        let (measured, _) = engine.isolate(|engine| step(engine, infinite, None));
+        let width = measured?.frame.width();
+        let relayout = !width.approx_eq(frame.width());
+        consistent_width = Some(width);
+        pod.size.x = width;
+        pod.expand.x = true;
+        if relayout {
+            (result, sink) = engine.isolate(|engine| step(engine, pod, None));
+        }
+    }
+
+    let MultiStep { mut frame, next } = result?;
+    engine.commit(sink);
+
     // Prepare fill and stroke.
-    let fill = elem.fill.get_ref(styles);
+    let fill = elem.fill.get_cloned(styles);
     let stroke = elem
         .stroke
         .resolve(styles)
@@ -200,55 +230,94 @@ pub fn layout_multi_block(
     let outset = LazyCell::new(|| elem.outset.resolve(styles).unwrap_or_default());
     let radius = LazyCell::new(|| elem.radius.resolve(styles).unwrap_or_default());
 
-    // Fetch/compute these outside of the loop.
-    let clip = elem.clip.get(styles);
-    let has_fill_or_stroke = fill.is_some() || stroke.iter().any(Option::is_some);
-    let has_inset = !inset.is_zero();
-    let is_explicit = matches!(body, None | Some(BlockBody::Content(_)));
-
     // Skip filling, stroking and labeling the first frame if it is empty and
     // a non-empty one follows.
-    let mut skip_first = false;
-    if let [first, rest @ ..] = fragment.as_slice() {
-        skip_first = first.is_empty() && rest.iter().any(|frame| !frame.is_empty());
+    let empty = frame.is_empty();
+    let vacant = empty && fixed.is_none() && frame.height().approx_empty();
+    let orphan = empty
+        && state.is_none()
+        && crate::flow::peek_remaining(
+            engine,
+            pod,
+            next.clone(),
+            |engine, pod, state| step(engine, pod, Some(state)),
+            |frame| !frame.is_empty(),
+        )?
+        .iter()
+        .any(|frame| !frame.is_empty());
+
+    // Explicit blocks are boundaries for gradient relativeness.
+    if matches!(body, None | Some(BlockBody::Content(_))) {
+        frame.set_kind(FrameKind::Hard);
     }
 
-    // Post-process to apply insets, clipping, fills, and strokes.
-    for (i, (frame, region)) in fragment.iter_mut().zip(pod.iter()).enumerate() {
-        // Explicit blocks are boundaries for gradient relativeness.
-        if is_explicit {
-            frame.set_kind(FrameKind::Hard);
-        }
+    // Enforce a correct frame size on the expanded axes. Do this before
+    // applying the inset, since the pod shrunk.
+    frame.set_size(pod.expand.select(pod.size, frame.size()));
 
-        // Enforce a correct frame size on the expanded axes. Do this before
-        // applying the inset, since the pod shrunk.
-        frame.set_size(pod.expand.select(region, frame.size()));
-
-        // Apply the inset.
-        if has_inset {
-            crate::pad::grow(frame, &inset);
-        }
-
-        // Clip the contents, if requested.
-        if clip {
-            frame.clip(clip_rect(frame.size(), &radius, &stroke, &outset));
-        }
-
-        // Add fill and/or stroke.
-        if has_fill_or_stroke && (i > 0 || !skip_first) {
-            fill_and_stroke(frame, fill.clone(), &stroke, &outset, &radius, elem.span());
-        }
+    // Apply the inset.
+    if !inset.is_zero() {
+        crate::pad::grow(&mut frame, &inset);
     }
 
-    // Assign label to each frame in the fragment.
-    if let Some(label) = elem.label() {
-        // Skip empty orphan frames, as a label would make them non-empty.
-        for frame in fragment.iter_mut().skip(if skip_first { 1 } else { 0 }) {
-            frame.label(label);
-        }
+    // Clip the contents, if requested.
+    if elem.clip.get(styles) {
+        frame.clip(clip_rect(frame.size(), &radius, &stroke, &outset));
     }
 
-    Ok(fragment)
+    // Add fill and/or stroke.
+    if !orphan && (fill.is_some() || stroke.iter().any(Option::is_some)) {
+        fill_and_stroke(&mut frame, fill, &stroke, &outset, &radius, elem.span());
+    }
+
+    // Assign label to each frame. Skip an empty orphan frame, as a label would
+    // make it non-empty.
+    if let Some(label) = elem.label()
+        && !orphan
+    {
+        frame.label(label);
+    }
+
+    let next = next.map(|body| BlockState {
+        body,
+        fixed: fixed.map(|fixed| fixed - buf[0]),
+        width: consistent_width,
+    });
+
+    Ok(BlockStep { frame, next, orphan, vacant })
+}
+
+/// Where a breakable block continues.
+#[derive(Clone, Hash)]
+pub struct BlockState {
+    /// Where the body continues.
+    body: MultiState,
+    /// What remains of the block's fixed height, if it has one.
+    fixed: Option<Abs>,
+    /// The width that the body's frames have, if it must be consistent.
+    width: Option<Abs>,
+}
+
+/// The result of laying out one region of a breakable block.
+#[derive(Clone)]
+pub struct BlockStep {
+    /// The frame for the region.
+    pub frame: Frame,
+    /// Where the block continues, if it does.
+    pub next: Option<BlockState>,
+    /// Whether this is the first frame and holds nothing of the body, although
+    /// a later one does.
+    pub orphan: bool,
+    /// Whether the frame holds nothing of the body, but at most the block's
+    /// own decoration, and nothing in it takes up space, like spacing or a
+    /// fixed height do.
+    pub vacant: bool,
+}
+
+impl FrameModify for BlockStep {
+    fn modify(&mut self, modifiers: &FrameModifiers) {
+        self.frame.modify(modifiers);
+    }
 }
 
 /// Builds the pod region for an unbreakable sized container.

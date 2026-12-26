@@ -80,3 +80,42 @@ Hi
 --- issue-5024-spill-backlog paged ---
 #set page(columns: 2, height: 50pt)
 #columns(2)[Hello]
+
+--- flow-spill-restart-widow paged ---
+// A float queued to the next page shrinks it. The block breaks assuming the
+// full next page, moving the widow pair "CCC" and "DDD" along. Since the pair
+// doesn't fit below the float, it must move on once more without losing "CCC",
+// and without leaving an empty part of the block behind.
+#set page(width: 200pt, height: 200pt, margin: 10pt)
+#set text(size: 10pt)
+#for i in range(10) [Filler #i.\ ]
+#place(auto, float: true, rect(width: 100%, height: 150pt, fill: aqua))
+#block(breakable: true, stroke: red)[AAA.\ BBB.\ CCC.\ DDD.]
+
+--- flow-spill-skip-full-region paged ---
+// The block's remains have no height. When the page they spill into is taken
+// up by a float, they must not be dropped, but move to the page after.
+#set page(width: 120pt, height: 100pt, margin: 10pt)
+Hello
+#place(auto, float: true, rect(width: 100%, height: 100%, fill: aqua))
+#block(breakable: true, stroke: blue, width: 100%)[
+  #rect(width: 100%, height: 50pt)
+  #line(length: 100%, stroke: red + 2pt)
+]
+After
+
+--- flow-spill-block-width-consistent paged ---
+// The block's first region checks that its frames have the same width with
+// predictions of the upcoming regions. The float on the third page leaves no
+// room for the widow pair, so the block's frame there is empty. It must still
+// be as wide as the others.
+#set page(width: 200pt, height: 100pt, margin: 10pt)
+#set par(spacing: 4pt, leading: 4pt)
+Hello
+#v(36pt)
+#place(auto, float: true, rect(width: 100%, height: 40pt, fill: aqua))
+#place(auto, float: true, rect(width: 100%, height: 40pt, fill: teal))
+#block(breakable: true, stroke: blue)[
+  #for i in range(4) [#box(width: 150pt, height: 10pt, fill: gray)\ ]
+  #box(width: 20pt, height: 10pt, fill: red)
+]

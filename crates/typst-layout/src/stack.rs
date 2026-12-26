@@ -3,11 +3,13 @@ use typst_library::engine::Engine;
 use typst_library::foundations::{Content, Packed, Resolve, StyleChain, StyledElem};
 use typst_library::introspection::{Locator, SplitLocator};
 use typst_library::layout::{
-    Abs, AlignElem, Axes, Axis, Dir, FixedAlignment, Fr, Fragment, Frame, HElem, Point,
-    Regions, Size, Spacing, StackChild, StackElem, VElem,
+    Abs, AlignElem, Axes, Axis, Dir, FixedAlignment, Fr, Fragment, Frame, HElem,
+    MultiState, MultiStep, Point, Regions, Size, Spacing, StackChild, StackElem, VElem,
 };
 use typst_syntax::Span;
 use typst_utils::{Get, Numeric};
+
+use crate::flow::layout_upfront;
 
 /// Layout the stack.
 #[typst_macros::time(span = elem.span())]
@@ -17,17 +19,22 @@ pub fn layout_stack(
     locator: Locator,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment> {
-    layout_stack_internal::<fn(&mut Engine, StyleChain, Regions) -> SourceResult<Fragment>>(
-        elem.children.iter().map(From::from),
-        elem.span(),
-        elem.spacing.get(styles),
-        elem.dir.get(styles),
-        engine,
-        locator,
-        styles,
-        regions,
-    )
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep> {
+    layout_upfront(regions, state, |regions| {
+        layout_stack_internal::<
+            fn(&mut Engine, StyleChain, Regions) -> SourceResult<Fragment>,
+        >(
+            elem.children.iter().map(From::from),
+            elem.span(),
+            elem.spacing.get(styles),
+            elem.dir.get(styles),
+            engine,
+            locator,
+            styles,
+            regions,
+        )
+    })
 }
 
 /// Similar to a [`StackChild`], but with an additional variant that allows

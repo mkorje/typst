@@ -1,3 +1,8 @@
+use std::any::{Any, TypeId};
+use std::fmt::{self, Debug, Formatter};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use crate::diag::{HintedStrResult, SourceResult, bail};
 use crate::engine::Engine;
 use crate::foundations::{
@@ -6,8 +11,8 @@ use crate::foundations::{
 };
 use crate::introspection::Locator;
 use crate::layout::{
-    Abs, Corners, Em, Fr, Fragment, Frame, Length, Region, Regions, Rel, Sides, Size,
-    Spacing, VAlignment,
+    Abs, Corners, Em, Fr, Frame, Length, Region, Regions, Rel, Sides, Size, Spacing,
+    VAlignment,
 };
 use crate::visualize::{Paint, Stroke};
 
@@ -427,6 +432,21 @@ impl BlockElem {
     }
 
     /// Create a block with a custom multi-region layouter.
+    ///
+    /// The layouter is laid out one region at a time: It is called once per
+    /// region. It receives the current region followed by predictions of the
+    /// upcoming regions and the state it returned for the previous region
+    /// (`None` for the first one). It returns the frame for the current region
+    /// and, if it continues, its state for the next region. For a given state
+    /// and regions, it must always produce the same result.
+    ///
+    /// The state must only say how far the layouter got. In particular, it
+    /// must not hold anything laid out into the upcoming regions: Their
+    /// predictions may only influence where the current region's frame
+    /// breaks. Then, continuing a state with any regions neither loses nor
+    /// duplicates content, and the caller is free to lay out a region again
+    /// with better predictions.
+    #[expect(clippy::type_complexity)]
     pub fn multi_layouter<T: NativeElement>(
         captured: Packed<T>,
         f: fn(
@@ -435,7 +455,8 @@ impl BlockElem {
             locator: Locator,
             styles: StyleChain,
             regions: Regions,
-        ) -> SourceResult<Fragment>,
+            state: Option<&MultiState>,
+        ) -> SourceResult<MultiStep>,
     ) -> Self {
         Self::new().with_body(Some(BlockBody::MultiLayouter(
             callbacks::BlockMultiCallback::new(captured, f),
@@ -451,9 +472,74 @@ pub enum BlockBody {
     /// The block contains a layout callback that needs access to just one
     /// base region.
     SingleLayouter(callbacks::BlockSingleCallback),
-    /// The block contains a layout callback that needs access to the exact
-    /// regions.
+    /// The block contains a layout callback that is laid out one region at a
+    /// time.
     MultiLayouter(callbacks::BlockMultiCallback),
+}
+
+/// The type-erased state of a multi-region layouter between regions. See
+/// [`BlockElem::multi_layouter`].
+///
+/// States are compared and hashed by their content: Each state is hashed once
+/// when it is created. Since states only say how far a layouter got, two
+/// layouts that got equally far have equal states, and layout continuing from
+/// them can share its memoized results, e.g. after layout was redone for an
+/// earlier region, or in the next compilation.
+#[derive(Clone)]
+pub struct MultiState {
+    /// The hash of the state.
+    hash: u128,
+    /// The layouter's state.
+    state: Arc<dyn Any + Send + Sync>,
+}
+
+impl MultiState {
+    /// Wraps a layouter's state.
+    pub fn new<S: Hash + Send + Sync + 'static>(state: S) -> Self {
+        Self {
+            hash: typst_utils::hash128(&(TypeId::of::<S>(), &state)),
+            state: Arc::new(state),
+        }
+    }
+
+    /// Accesses the layouter's state.
+    ///
+    /// Panics if the state is of a different type.
+    pub fn get<S: 'static>(&self) -> &S {
+        self.state
+            .downcast_ref()
+            .expect("multi-region layouter state has wrong type")
+    }
+}
+
+impl PartialEq for MultiState {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+    }
+}
+
+impl Eq for MultiState {}
+
+impl Hash for MultiState {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
+impl Debug for MultiState {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.pad("MultiState(..)")
+    }
+}
+
+/// The result of laying out one region with a multi-region layouter. See
+/// [`BlockElem::multi_layouter`].
+#[derive(Debug, Clone)]
+pub struct MultiStep {
+    /// The frame for the region.
+    pub frame: Frame,
+    /// The layouter's state for the next region, if it continues.
+    pub next: Option<MultiState>,
 }
 
 impl Default for BlockBody {
@@ -731,6 +817,7 @@ mod callbacks {
             locator: Locator,
             styles: StyleChain,
             regions: Regions,
-        ) -> SourceResult<Fragment>
+            state: Option<&MultiState>,
+        ) -> SourceResult<MultiStep>
     }
 }

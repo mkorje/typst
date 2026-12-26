@@ -262,6 +262,9 @@ f75d4bf9daa6ce41d6acd0175df192e8 flow-first-region-counter-update-placed-and-lin
 fcac8d00080f4153fedd8fdf32b115ef flow-heading-no-orphan-with-footnote
 45e70d7270b37c72ed18e66cbb65346f flow-heading-orphan-forced-with-footnote
 a5e12212082ae6695b84dcf1b380d691 flow-par-no-orphan-and-widow-lines
+d33240bbb9bcafadc35618780870f011 flow-spill-block-width-consistent
+c3af14f76729606f9f275e88afb0839e flow-spill-restart-widow
+219522a37089904f386da070434c4bd9 flow-spill-skip-full-region
 c31d857e9706824d68f74a518c9c877b flow-widow-forced
 edecb8bc8f4a9edacf34fbe986fc64f7 fold-vec-order-meta
 0afc813b427d9aad3ec0b36f37de27db fold-vec-order-text-decos
