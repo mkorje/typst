@@ -10,7 +10,6 @@ pub(crate) use self::block::unbreakable_pod;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 
-use bumpalo::Bump;
 use comemo::{Track, Tracked, TrackedMut};
 use ecow::EcoVec;
 use rustc_hash::FxHashSet;
@@ -18,7 +17,7 @@ use typst_library::diag::{At, SourceResult, bail};
 use typst_library::engine::{Engine, Route, Sink, Traced};
 use typst_library::foundations::{Content, Packed, Resolve, StyleChain};
 use typst_library::introspection::{
-    Introspector, Location, Locator, LocatorLink, SplitLocator, Tag,
+    Introspector, Location, Locator, LocatorLink, SplitLocator,
 };
 use typst_library::layout::{
     Abs, Angle, ColumnsElem, Dir, Em, Fragment, Frame, HAlignment, PageElem, Region,
@@ -208,23 +207,29 @@ pub fn layout_flow<'a>(
 
     // Collect the elements into pre-processed children. These are much easier
     // to handle than the raw elements.
-    let bump = Bump::new();
+    let styles = StyleChain::trunk_from_pairs(children).unwrap_or(shared);
+    let children_locator = locator.next(&());
     let children = collect(
         engine,
-        &bump,
         children,
-        locator.next(&()),
+        children_locator.relayout(),
+        styles,
         Size::new(config.columns.width, regions.full),
         regions.expand.x,
         mode,
     )?;
 
-    let mut work = Work::new(&children);
+    let cx = FlowCx {
+        children: &children,
+        styles,
+        locator: children_locator,
+    };
+    let mut work = Work::new(children.len());
     let mut finished = vec![];
 
     // This loop runs once per region produced by the flow layout.
     loop {
-        let frame = compose(engine, &mut work, &config, locator.next(&()), regions)?;
+        let frame = compose(engine, &mut work, &cx, &config, locator.next(&()), regions)?;
         finished.push(frame);
 
         // Terminate the loop when everything is processed, though draining the
@@ -301,36 +306,48 @@ fn configuration<'x>(
     }
 }
 
+/// The children of a flow and what is needed to lay them out.
+struct FlowCx<'a> {
+    /// The prepared children.
+    children: &'a [Child],
+    /// The styles that the styles of the children are relative to.
+    styles: StyleChain<'a>,
+    /// A locator with the same link as the locators of the children, which
+    /// are stored by their local hash.
+    locator: Locator<'a>,
+}
+
 /// The work that is left to do by flow layout.
 ///
-/// The lifetimes 'a and 'b are used across flow layout:
-/// - 'a is that of the content coming out of realization
-/// - 'b is that of the collected/prepared children
+/// Refers to the children by their index, so that it doesn't borrow them.
 #[derive(Clone)]
-struct Work<'a, 'b> {
-    /// Children that we haven't processed yet. This slice shrinks over time.
-    children: &'b [Child<'a>],
+struct Work {
+    /// The index of the first child that we haven't processed yet.
+    cursor: usize,
+    /// The number of children.
+    len: usize,
     /// Leftovers from a breakable block.
-    spill: Option<MultiSpill<'a, 'b>>,
+    spill: Option<MultiSpill>,
     /// Queued floats that didn't fit in previous regions.
-    floats: EcoVec<&'b PlacedChild<'a>>,
+    floats: EcoVec<usize>,
     /// Queued footnotes that didn't fit in previous regions.
     footnotes: EcoVec<Packed<FootnoteElem>>,
     /// Spilled frames of a footnote that didn't fully fit. Similar to `spill`.
     footnote_spill: Option<std::vec::IntoIter<Frame>>,
     /// Queued tags that will be attached to the next frame.
-    tags: EcoVec<&'a Tag>,
+    tags: EcoVec<usize>,
     /// Identifies floats and footnotes that can be skipped if visited because
     /// they were already handled and incorporated as column or page level
     /// insertions.
     skips: Rc<FxHashSet<Location>>,
 }
 
-impl<'a, 'b> Work<'a, 'b> {
-    /// Create the initial work state from a list of children.
-    fn new(children: &'b [Child<'a>]) -> Self {
+impl Work {
+    /// Create the initial work state for the given number of children.
+    fn new(len: usize) -> Self {
         Self {
-            children,
+            cursor: 0,
+            len,
             spill: None,
             floats: EcoVec::new(),
             footnotes: EcoVec::new(),
@@ -340,19 +357,19 @@ impl<'a, 'b> Work<'a, 'b> {
         }
     }
 
-    /// Get the first unprocessed child, from the start of the slice.
-    fn head(&self) -> Option<&'b Child<'a>> {
-        self.children.first()
+    /// Get the index of the first unprocessed child.
+    fn head(&self) -> Option<usize> {
+        (self.cursor < self.len).then_some(self.cursor)
     }
 
-    /// Mark the `head()` child as processed, advancing the slice by one.
+    /// Mark the `head()` child as processed.
     fn advance(&mut self) {
-        self.children = &self.children[1..];
+        self.cursor += 1;
     }
 
     /// Whether all work is done. This means we can terminate flow layout.
     fn done(&self) -> bool {
-        self.children.is_empty()
+        self.cursor == self.len
             && self.spill.is_none()
             && self.floats.is_empty()
             && self.footnote_spill.is_none()

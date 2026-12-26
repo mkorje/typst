@@ -203,6 +203,22 @@ impl<'a> Locator<'a> {
     pub fn relayout(&self) -> Self {
         Self { local: self.local, outer: self.outer }
     }
+
+    /// The local hash of this locator, which identifies it relative to its outer
+    /// link.
+    ///
+    /// Together with [`with_local`](Self::with_local), this allows storing a
+    /// locator independently of its link and restoring it under an equivalent
+    /// one, e.g. across memoization boundaries.
+    pub fn local(&self) -> u128 {
+        self.local
+    }
+
+    /// Creates a locator with the same outer link as this one, but the given
+    /// local hash. See [`local`](Self::local).
+    pub fn with_local(&self, local: u128) -> Self {
+        Self { local, outer: self.outer }
+    }
 }
 
 #[comemo::track]

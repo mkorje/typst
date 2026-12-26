@@ -80,20 +80,20 @@ pub fn distribute(
 /// State for distribution.
 ///
 /// See [Composer] regarding lifetimes.
-struct Distributor<'a, 'b, 'x, 'y, 'z> {
+struct Distributor<'a, 'x, 'y, 'z> {
     /// The composer that is used to handle insertions.
-    composer: &'z mut Composer<'a, 'b, 'x, 'y>,
+    composer: &'z mut Composer<'a, 'x, 'y>,
     /// Regions which are continuously shrunk as new items are added.
     regions: Regions<'z>,
     /// Already laid out items, not yet aligned.
-    items: Vec<Item<'a, 'b>>,
+    items: Vec<Item<'a>>,
     /// Size used by laid out items.
     used: Size,
     /// The target height for column balancing.
     target: Option<Abs>,
     /// A snapshot which can be restored to migrate a suffix of sticky blocks to
     /// the next region.
-    sticky: Option<DistributionSnapshot<'a, 'b>>,
+    sticky: Option<DistributionSnapshot>,
     /// Whether the current group of consecutive sticky blocks are still sticky
     /// and may migrate with the attached frame. This is `None` while we aren't
     /// processing sticky blocks. On the first sticky block, this will become
@@ -117,27 +117,27 @@ struct Distributor<'a, 'b, 'x, 'y, 'z> {
 }
 
 /// A snapshot of the distribution state.
-struct DistributionSnapshot<'a, 'b> {
-    work: Work<'a, 'b>,
+struct DistributionSnapshot {
+    work: Work,
     items: usize,
     used: Size,
 }
 
 /// A laid out item in a distribution.
-enum Item<'a, 'b> {
+enum Item<'a> {
     /// An introspection tag.
     Tag(&'a Tag),
     /// Absolute spacing and its weakness level.
     Abs(Abs, u8),
     /// Fractional spacing or a fractional block.
-    Fr(Fr, u8, Option<&'b SingleChild<'a>>),
+    Fr(Fr, u8, Option<&'a SingleChild>),
     /// A frame for a laid out line or block.
     Frame(Frame, Axes<FixedAlignment>),
     /// A frame for an absolutely (not floatingly) placed child.
-    Placed(Frame, &'b PlacedChild<'a>),
+    Placed(Frame, &'a PlacedChild),
 }
 
-impl Item<'_, '_> {
+impl Item<'_> {
     /// Whether this item should be migrated to the next region if the region
     /// consists solely of such items.
     fn migratable(&self) -> bool {
@@ -155,7 +155,7 @@ impl Item<'_, '_> {
     }
 }
 
-impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
+impl<'a> Distributor<'a, '_, '_, '_> {
     /// Distributes content into the region.
     fn run(&mut self) -> Result<(), Stop> {
         // First, handle spill of a breakable block.
@@ -165,8 +165,9 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
 
         // If spill are taken care of, process children until no space is left
         // or no children are left.
-        while let Some(child) = self.composer.work.head() {
-            self.child(child)?;
+        let children = self.composer.cx.children;
+        while let Some(index) = self.composer.work.head() {
+            self.child(&children[index], index)?;
             self.composer.work.advance();
         }
 
@@ -180,15 +181,15 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
     /// - Returns `Err(Stop::Relayout(_))` if the region needs to be relayouted
     ///   due to an insertion (float/footnote).
     /// - Returns `Err(Stop::Error(_))` if there was a fatal error.
-    fn child(&mut self, child: &'b Child<'a>) -> Result<(), Stop> {
+    fn child(&mut self, child: &'a Child, index: usize) -> Result<(), Stop> {
         match child {
-            Child::Tag(tag) => self.tag(tag),
+            Child::Tag(_) => self.tag(index),
             Child::Rel(amount, weakness) => self.rel(*amount, *weakness),
             Child::Fr(fr, weakness) => self.fr(*fr, *weakness),
             Child::Line(line) => self.line(line)?,
             Child::Single(single) => self.single(single)?,
-            Child::Multi(multi) => self.multi(multi)?,
-            Child::Placed(placed) => self.placed(placed)?,
+            Child::Multi(multi) => self.multi(multi, index)?,
+            Child::Placed(placed) => self.placed(placed, index)?,
             Child::Flush => self.flush()?,
             Child::Break(weak) => self.break_(*weak)?,
         }
@@ -196,15 +197,19 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
     }
 
     /// Processes a tag.
-    fn tag(&mut self, tag: &'a Tag) {
-        self.composer.work.tags.push(tag);
+    fn tag(&mut self, index: usize) {
+        self.composer.work.tags.push(index);
     }
 
     /// Generate items for pending tags.
     fn flush_tags(&mut self) {
         if !self.composer.work.tags.is_empty() {
+            let children = self.composer.cx.children;
             let tags = &mut self.composer.work.tags;
-            self.items.extend(tags.iter().copied().map(Item::Tag));
+            self.items.extend(tags.iter().map(|&i| match &children[i] {
+                Child::Tag(tag) => Item::Tag(tag),
+                _ => unreachable!("child is not a tag"),
+            }));
             tags.clear();
         }
     }
@@ -341,7 +346,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
     }
 
     /// Processes a line of a paragraph.
-    fn line(&mut self, line: &'b LineChild) -> Result<(), Stop> {
+    fn line(&mut self, line: &'a LineChild) -> Result<(), Stop> {
         // If the line doesn't fit and a followup region may improve things,
         // finish the region.
         if !self.fits(line.frame.height()) && self.regions.may_progress() {
@@ -366,10 +371,11 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
     }
 
     /// Processes an unbreakable block.
-    fn single(&mut self, single: &'b SingleChild<'a>) -> Result<(), Stop> {
+    fn single(&mut self, single: &'a SingleChild) -> Result<(), Stop> {
         // Lay out the block.
         let frame = single.layout(
             self.composer.engine,
+            self.composer.cx,
             Region::new(self.regions.base(), self.regions.expand),
         )?;
 
@@ -397,7 +403,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
     }
 
     /// Processes a breakable block.
-    fn multi(&mut self, multi: &'b MultiChild<'a>) -> Result<(), Stop> {
+    fn multi(&mut self, multi: &'a MultiChild, index: usize) -> Result<(), Stop> {
         let mut pod = self.regions;
 
         // For column balancing, reduce the region size for layout.
@@ -413,7 +419,8 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
         }
 
         // Lay out the block.
-        let (frame, spill) = multi.layout(self.composer.engine, pod)?;
+        let (frame, spill) =
+            multi.layout(self.composer.engine, self.composer.cx, index, pod)?;
         if frame.is_empty()
             && spill.as_ref().is_some_and(|s| s.exist_non_empty_frame)
             && self.regions.may_progress()
@@ -438,7 +445,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
     }
 
     /// Processes spillover from a breakable block.
-    fn multi_spill(&mut self, spill: MultiSpill<'a, 'b>) -> Result<(), Stop> {
+    fn multi_spill(&mut self, spill: MultiSpill) -> Result<(), Stop> {
         let mut pod = self.regions;
 
         // For column balancing, reduce the region size for layout.
@@ -454,9 +461,12 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
         }
 
         // Lay out the spilled remains.
-        let align = spill.align();
-        let (frame, spill) = spill.layout(self.composer.engine, pod)?;
-        self.frame(frame, align, false, true)?;
+        let Child::Multi(multi) = &self.composer.cx.children[spill.index] else {
+            unreachable!("child is not a breakable block");
+        };
+        let (frame, spill) =
+            spill.layout(self.composer.engine, self.composer.cx, multi, pod)?;
+        self.frame(frame, multi.align, false, true)?;
 
         // If there's still more, save it into the `spill` and finish the
         // region.
@@ -531,7 +541,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
     }
 
     /// Processes an absolutely or floatingly placed child.
-    fn placed(&mut self, placed: &'b PlacedChild<'a>) -> Result<(), Stop> {
+    fn placed(&mut self, placed: &'a PlacedChild, index: usize) -> Result<(), Stop> {
         if placed.float {
             // If the element is floatingly placed, let the composer handle it.
             // It might require relayout because the area available for
@@ -541,14 +551,18 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
             let weak_spacing = self.weak_spacing();
             self.use_height(-weak_spacing);
             self.composer.float(
-                placed,
+                index,
                 &self.regions,
                 self.has_frame(),
                 Migration::ALLOW,
             )?;
             self.use_height(weak_spacing);
         } else {
-            let frame = placed.layout(self.composer.engine, self.regions.base())?;
+            let frame = placed.layout(
+                self.composer.engine,
+                self.composer.cx,
+                self.regions.base(),
+            )?;
             self.composer.footnotes(
                 &self.regions,
                 &frame,
@@ -590,7 +604,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
     fn finalize(
         mut self,
         region: Region,
-        init: DistributionSnapshot<'a, 'b>,
+        init: DistributionSnapshot,
         forced: bool,
     ) -> SourceResult<(Frame, Abs)> {
         if forced {
@@ -636,7 +650,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
                 let Item::Fr(v, _, Some(single)) = item else { continue };
                 let length = v.share(frs, fr_space);
                 let pod = Region::new(Size::new(region.size.x, length), region.expand);
-                let frame = single.layout(self.composer.engine, pod)?;
+                let frame = single.layout(self.composer.engine, self.composer.cx, pod)?;
                 self.used.x.set_max(frame.width());
                 fr_frames.push(frame);
             }
@@ -724,7 +738,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
     }
 
     /// Create a snapshot of the work and items.
-    fn snapshot(&self) -> DistributionSnapshot<'a, 'b> {
+    fn snapshot(&self) -> DistributionSnapshot {
         DistributionSnapshot {
             work: self.composer.work.clone(),
             items: self.items.len(),
@@ -733,7 +747,7 @@ impl<'a, 'b> Distributor<'a, 'b, '_, '_, '_> {
     }
 
     /// Restore a snapshot of the work and items.
-    fn restore(&mut self, snapshot: DistributionSnapshot<'a, 'b>) {
+    fn restore(&mut self, snapshot: DistributionSnapshot) {
         *self.composer.work = snapshot.work;
         self.items.truncate(snapshot.items);
         self.used = snapshot.used;

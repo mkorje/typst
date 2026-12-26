@@ -2,12 +2,10 @@ use std::cell::{LazyCell, RefCell};
 use std::fmt::{self, Debug, Formatter};
 use std::hash::Hash;
 
-use bumpalo::Bump;
-use bumpalo::boxed::Box as BumpBox;
 use comemo::{Track, Tracked, TrackedMut};
 use typst_library::diag::{SourceResult, bail, warning};
 use typst_library::engine::{Engine, Route, Sink, Traced};
-use typst_library::foundations::{Packed, Resolve, Smart, StyleChain};
+use typst_library::foundations::{Packed, Resolve, Smart, StyleChain, Styles};
 use typst_library::introspection::{
     Introspector, Location, Locator, LocatorLink, SplitLocator, Tag, TagElem,
 };
@@ -22,26 +20,32 @@ use typst_library::text::TextElem;
 use typst_library::{Library, World};
 use typst_utils::{LazyHash, Protected, SliceExt};
 
-use super::{FlowMode, layout_multi_block, layout_single_block};
+use super::{FlowCx, FlowMode, layout_multi_block, layout_single_block};
 use crate::inline::ParSituation;
 use crate::modifiers::layout_and_modify;
 
 /// Collects all elements of the flow into prepared children. These are much
 /// simpler to handle than the raw elements.
+///
+/// The prepared children don't borrow from the realized content, so that they
+/// can outlive it: Their styles are stored relative to the `shared` styles,
+/// which all children's styles must extend, and their locators by their local
+/// hash.
 #[typst_macros::time]
 pub fn collect<'a>(
     engine: &mut Engine,
-    bump: &'a Bump,
     children: &[Pair<'a>],
     locator: Locator<'a>,
+    shared: StyleChain<'a>,
     base: Size,
     expand: bool,
     mode: FlowMode,
-) -> SourceResult<Vec<Child<'a>>> {
+) -> SourceResult<Vec<Child>> {
     Collector {
         engine,
-        bump,
         locator: locator.split(),
+        shared: shared.links().count(),
+        relative: None,
         base,
         expand,
         output: Vec::with_capacity(children.len()),
@@ -53,28 +57,27 @@ pub fn collect<'a>(
 /// State for collection.
 struct Collector<'a, 'x, 'y> {
     engine: &'x mut Engine<'y>,
-    bump: &'a Bump,
     base: Size,
     expand: bool,
     locator: SplitLocator<'a>,
-    output: Vec<Child<'a>>,
+    /// The number of links of the shared style chain.
+    shared: usize,
+    /// The styles for which [`Self::relative`] was last called with the result.
+    relative: Option<(StyleChain<'a>, Styles)>,
+    output: Vec<Child>,
     par_situation: ParSituation,
 }
 
 impl<'a> Collector<'a, '_, '_> {
     /// Perform the collection.
-    fn run(
-        mut self,
-        children: &[Pair<'a>],
-        mode: FlowMode,
-    ) -> SourceResult<Vec<Child<'a>>> {
+    fn run(mut self, children: &[Pair<'a>], mode: FlowMode) -> SourceResult<Vec<Child>> {
         // Extract leading and trailing tags.
         let (start, end) = children.split_prefix_suffix(|(c, _)| c.is::<TagElem>());
         let inner = &children[start..end];
 
         for (c, _) in &children[..start] {
             let elem = c.to_packed::<TagElem>().unwrap();
-            self.output.push(Child::Tag(&elem.tag));
+            self.output.push(Child::Tag(elem.tag.clone()));
         }
 
         match mode {
@@ -84,7 +87,7 @@ impl<'a> Collector<'a, '_, '_> {
 
         for (c, _) in &children[end..] {
             let elem = c.to_packed::<TagElem>().unwrap();
-            self.output.push(Child::Tag(&elem.tag));
+            self.output.push(Child::Tag(elem.tag.clone()));
         }
 
         Ok(self.output)
@@ -94,7 +97,7 @@ impl<'a> Collector<'a, '_, '_> {
     fn run_block(&mut self, children: &[Pair<'a>]) -> SourceResult<()> {
         for &(child, styles) in children {
             if let Some(elem) = child.to_packed::<TagElem>() {
-                self.output.push(Child::Tag(&elem.tag));
+                self.output.push(Child::Tag(elem.tag.clone()));
             } else if let Some(elem) = child.to_packed::<VElem>() {
                 self.v(elem, styles);
             } else if let Some(elem) = child.to_packed::<ParElem>() {
@@ -228,8 +231,7 @@ impl<'a> Collector<'a, '_, '_> {
                 frame.height()
             };
 
-            self.output
-                .push(Child::Line(self.boxed(LineChild { frame, align, need })));
+            self.output.push(Child::Line(LineChild { frame, align, need }));
         }
     }
 
@@ -241,7 +243,7 @@ impl<'a> Collector<'a, '_, '_> {
         styles: StyleChain<'a>,
         alone: bool,
     ) {
-        let locator = self.locator.next(&elem.span());
+        let locator = self.locator.next(&elem.span()).local();
         let align = styles.resolve(AlignElem::alignment);
         let sticky = elem.sticky.get(styles);
         let breakable = elem.breakable.get(styles);
@@ -259,8 +261,11 @@ impl<'a> Collector<'a, '_, '_> {
 
         self.output.push(spacing(elem.above.get(styles)));
 
+        let below = spacing(elem.below.get(styles));
+        let elem = elem.clone();
+        let styles = self.relative(styles);
         if !breakable || fr.is_some() {
-            self.output.push(Child::Single(self.boxed(SingleChild {
+            self.output.push(Child::Single(Box::new(SingleChild {
                 align,
                 sticky,
                 alone,
@@ -271,7 +276,7 @@ impl<'a> Collector<'a, '_, '_> {
                 cell: CachedCell::new(),
             })));
         } else {
-            self.output.push(Child::Multi(self.boxed(MultiChild {
+            self.output.push(Child::Multi(Box::new(MultiChild {
                 align,
                 sticky,
                 alone,
@@ -282,7 +287,7 @@ impl<'a> Collector<'a, '_, '_> {
             })));
         }
 
-        self.output.push(spacing(elem.below.get(styles)));
+        self.output.push(below);
         self.par_situation = ParSituation::Other;
     }
 
@@ -321,17 +326,18 @@ impl<'a> Collector<'a, '_, '_> {
             );
         }
 
-        let locator = self.locator.next(&elem.span());
+        let locator = self.locator.next(&elem.span()).local();
         let clearance = elem.clearance.resolve(styles);
         let delta = Axes::new(elem.dx.get(styles), elem.dy.get(styles)).resolve(styles);
-        self.output.push(Child::Placed(self.boxed(PlacedChild {
+        let styles = self.relative(styles);
+        self.output.push(Child::Placed(Box::new(PlacedChild {
             align_x,
             align_y,
             scope,
             float,
             clearance,
             delta,
-            elem,
+            elem: elem.clone(),
             styles,
             locator,
             alignment,
@@ -341,32 +347,38 @@ impl<'a> Collector<'a, '_, '_> {
         Ok(())
     }
 
-    /// Wraps a value in a bump-allocated box to reduce its footprint in the
-    /// [`Child`] enum.
-    fn boxed<T>(&self, value: T) -> BumpBox<'a, T> {
-        BumpBox::new_in(value, self.bump)
+    /// Determines a child's styles relative to the shared ones.
+    fn relative(&mut self, styles: StyleChain<'a>) -> Styles {
+        match &self.relative {
+            Some((last, relative)) if *last == styles => relative.clone(),
+            _ => {
+                let relative = styles.suffix(self.shared);
+                self.relative = Some((styles, relative.clone()));
+                relative
+            }
+        }
     }
 }
 
 /// A prepared child in flow layout.
 ///
-/// The larger variants are bump-boxed to keep the enum size down.
+/// The larger variants are boxed to keep the enum size down.
 #[derive(Debug)]
-pub enum Child<'a> {
+pub enum Child {
     /// An introspection tag.
-    Tag(&'a Tag),
+    Tag(Tag),
     /// Relative spacing with a specific weakness level.
     Rel(Rel<Abs>, u8),
     /// Fractional spacing with a specific weakness level.
     Fr(Fr, u8),
     /// An already layouted line of a paragraph.
-    Line(BumpBox<'a, LineChild>),
+    Line(LineChild),
     /// An unbreakable block.
-    Single(BumpBox<'a, SingleChild<'a>>),
+    Single(Box<SingleChild>),
     /// A breakable block.
-    Multi(BumpBox<'a, MultiChild<'a>>),
+    Multi(Box<MultiChild>),
     /// An absolutely or floatingly placed element.
-    Placed(BumpBox<'a, PlacedChild<'a>>),
+    Placed(Box<PlacedChild>),
     /// A place flush.
     Flush,
     /// An explicit column break.
@@ -383,20 +395,25 @@ pub struct LineChild {
 
 /// A child that encapsulates a prepared unbreakable block.
 #[derive(Debug)]
-pub struct SingleChild<'a> {
+pub struct SingleChild {
     pub align: Axes<FixedAlignment>,
     pub sticky: bool,
     pub alone: bool,
     pub fr: Option<Fr>,
-    elem: &'a Packed<BlockElem>,
-    styles: StyleChain<'a>,
-    locator: Locator<'a>,
+    elem: Packed<BlockElem>,
+    styles: Styles,
+    locator: u128,
     cell: CachedCell<SourceResult<Frame>>,
 }
 
-impl SingleChild<'_> {
+impl SingleChild {
     /// Build the child's frame given the region's base size.
-    pub fn layout(&self, engine: &mut Engine, region: Region) -> SourceResult<Frame> {
+    pub fn layout(
+        &self,
+        engine: &mut Engine,
+        cx: &FlowCx,
+        region: Region,
+    ) -> SourceResult<Frame> {
         self.cell.get_or_init(region, |mut region| {
             // Vertical expansion is only kept if this block is the only child.
             region.expand.y &= self.alone;
@@ -407,9 +424,9 @@ impl SingleChild<'_> {
                 engine.traced,
                 TrackedMut::reborrow_mut(&mut engine.sink),
                 engine.route.track(),
-                self.elem,
-                self.locator.track(),
-                self.styles,
+                &self.elem,
+                cx.locator.with_local(self.locator).track(),
+                cx.styles.chain(&self.styles),
                 region,
             )
         })
@@ -450,24 +467,26 @@ fn layout_single_impl(
 
 /// A child that encapsulates a prepared breakable block.
 #[derive(Debug)]
-pub struct MultiChild<'a> {
+pub struct MultiChild {
     pub align: Axes<FixedAlignment>,
     pub sticky: bool,
     alone: bool,
-    elem: &'a Packed<BlockElem>,
-    styles: StyleChain<'a>,
-    locator: Locator<'a>,
+    elem: Packed<BlockElem>,
+    styles: Styles,
+    locator: u128,
     cell: CachedCell<SourceResult<Fragment>>,
 }
 
-impl<'a> MultiChild<'a> {
+impl MultiChild {
     /// Build the child's frames given regions.
-    pub fn layout<'b>(
-        &'b self,
+    pub fn layout(
+        &self,
         engine: &mut Engine,
+        cx: &FlowCx,
+        index: usize,
         regions: Regions,
-    ) -> SourceResult<(Frame, Option<MultiSpill<'a, 'b>>)> {
-        let fragment = self.layout_full(engine, regions)?;
+    ) -> SourceResult<(Frame, Option<MultiSpill>)> {
+        let fragment = self.layout_full(engine, cx, regions)?;
         let exist_non_empty_frame = fragment.iter().any(|f| !f.is_empty());
 
         // Extract the first frame.
@@ -479,7 +498,7 @@ impl<'a> MultiChild<'a> {
         if frames.next().is_some() {
             spill = Some(MultiSpill {
                 exist_non_empty_frame,
-                multi: self,
+                index,
                 full: regions.full,
                 first: regions.size.y,
                 backlog: vec![],
@@ -495,6 +514,7 @@ impl<'a> MultiChild<'a> {
     fn layout_full(
         &self,
         engine: &mut Engine,
+        cx: &FlowCx,
         regions: Regions,
     ) -> SourceResult<Fragment> {
         self.cell.get_or_init(regions, |mut regions| {
@@ -507,9 +527,9 @@ impl<'a> MultiChild<'a> {
                 engine.traced,
                 TrackedMut::reborrow_mut(&mut engine.sink),
                 engine.route.track(),
-                self.elem,
-                self.locator.track(),
-                self.styles,
+                &self.elem,
+                cx.locator.with_local(self.locator).track(),
+                cx.styles.chain(&self.styles),
                 regions,
             )
         })
@@ -550,20 +570,24 @@ fn layout_multi_impl(
 
 /// The spilled remains of a `MultiChild` that broke across two regions.
 #[derive(Debug, Clone)]
-pub struct MultiSpill<'a, 'b> {
+pub struct MultiSpill {
     pub(super) exist_non_empty_frame: bool,
-    multi: &'b MultiChild<'a>,
+    /// The index of the child.
+    pub(super) index: usize,
     first: Abs,
     full: Abs,
     backlog: Vec<Abs>,
     min_backlog_len: usize,
 }
 
-impl MultiSpill<'_, '_> {
-    /// Build the spill's frames given regions.
+impl MultiSpill {
+    /// Build the spill's frames given regions. The `multi` must be the child
+    /// that spilled.
     pub fn layout(
         mut self,
         engine: &mut Engine,
+        cx: &FlowCx,
+        multi: &MultiChild,
         regions: Regions,
     ) -> SourceResult<(Frame, Option<Self>)> {
         // The first region becomes unchangeable and committed to our backlog.
@@ -591,9 +615,8 @@ impl MultiSpill<'_, '_> {
         };
 
         // Extract the not-yet-processed frames.
-        let mut frames = self
-            .multi
-            .layout_full(engine, pod)?
+        let mut frames = multi
+            .layout_full(engine, cx, pod)?
             .into_iter()
             .skip(self.backlog.len());
 
@@ -618,42 +641,43 @@ impl MultiSpill<'_, '_> {
 
         Ok((frame, spill))
     }
-
-    /// The alignment of the breakable block.
-    pub fn align(&self) -> Axes<FixedAlignment> {
-        self.multi.align
-    }
 }
 
 /// A child that encapsulates a prepared placed element.
 #[derive(Debug)]
-pub struct PlacedChild<'a> {
+pub struct PlacedChild {
     pub align_x: FixedAlignment,
     pub align_y: Smart<Option<FixedAlignment>>,
     pub scope: PlacementScope,
     pub float: bool,
     pub clearance: Abs,
     pub delta: Axes<Rel<Abs>>,
-    elem: &'a Packed<PlaceElem>,
-    styles: StyleChain<'a>,
-    locator: Locator<'a>,
+    elem: Packed<PlaceElem>,
+    styles: Styles,
+    locator: u128,
     alignment: Smart<Alignment>,
     cell: CachedCell<SourceResult<Frame>>,
 }
 
-impl PlacedChild<'_> {
+impl PlacedChild {
     /// Build the child's frame given the region's base size.
-    pub fn layout(&self, engine: &mut Engine, base: Size) -> SourceResult<Frame> {
+    pub fn layout(
+        &self,
+        engine: &mut Engine,
+        cx: &FlowCx,
+        base: Size,
+    ) -> SourceResult<Frame> {
         self.cell.get_or_init(base, |base| {
             let align = self.alignment.unwrap_or_else(|| Alignment::CENTER);
             let aligned = AlignElem::alignment.set(align).wrap();
-            let styles = self.styles.chain(&aligned);
+            let styles = cx.styles.chain(&self.styles);
+            let styles = styles.chain(&aligned);
 
             let mut frame = layout_and_modify(styles, |styles| {
                 crate::layout_frame(
                     engine,
                     &self.elem.body,
-                    self.locator.relayout(),
+                    cx.locator.with_local(self.locator),
                     styles,
                     Region::new(base, Axes::splat(false)),
                 )

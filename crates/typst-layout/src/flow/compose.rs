@@ -21,7 +21,7 @@ use typst_syntax::Span;
 use typst_utils::{NonZeroExt, Numeric};
 
 use super::distribute::distribute;
-use super::{Config, FlowMode, LineNumberConfig, PlacedChild, Work};
+use super::{Child, Config, FlowCx, FlowMode, LineNumberConfig, PlacedChild, Work};
 
 /// A control flow event during layout.
 ///
@@ -147,15 +147,17 @@ impl<M> Migration<M> {
 ///
 /// To lay out the in-flow contents of individual subregions, the composer
 /// invokes [distribution](distribute()).
-pub fn compose(
+pub(super) fn compose(
     engine: &mut Engine,
     work: &mut Work,
+    cx: &FlowCx,
     config: &Config,
     locator: Locator,
     regions: Regions,
 ) -> SourceResult<Frame> {
     Composer {
         engine,
+        cx,
         config,
         page_base: regions.base(),
         column: 0,
@@ -175,16 +177,16 @@ pub fn compose(
 /// it would force the lifetimes of various things to be equal if they
 /// shared a lifetime.
 ///
-/// The only interesting lifetimes are 'a and 'b. See [Work] for more details
-/// about them.
-pub struct Composer<'a, 'b, 'x, 'y> {
+/// The only interesting lifetime is 'a, which is that of the flow's children.
+pub struct Composer<'a, 'x, 'y> {
     pub engine: &'x mut Engine<'y>,
-    pub work: &'x mut Work<'a, 'b>,
+    pub work: &'x mut Work,
+    pub cx: &'x FlowCx<'a>,
     pub config: &'x Config<'x>,
     column: usize,
     page_base: Size,
-    page_insertions: Insertions<'a, 'b>,
-    column_insertions: Insertions<'a, 'b>,
+    page_insertions: Insertions<'a>,
+    column_insertions: Insertions<'a>,
     column_balancing_height: Option<Abs>,
     // These are here because they have to survive relayout (we could lose the
     // footnotes otherwise). For floats, we revisit them anyway, so it's okay to
@@ -194,7 +196,7 @@ pub struct Composer<'a, 'b, 'x, 'y> {
     footnote_queue: Vec<Packed<FootnoteElem>>,
 }
 
-impl<'a, 'b> Composer<'a, 'b, '_, '_> {
+impl Composer<'_, '_, '_> {
     /// Lay out a container/page region, including container/page insertions.
     fn page(mut self, locator: Locator, regions: Regions) -> SourceResult<Frame> {
         // This loop can restart region layout when requested to do so by a
@@ -438,8 +440,8 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         }
 
         // Process pending floats.
-        for placed in std::mem::take(&mut self.work.floats) {
-            self.float(placed, &regions, false, Migration::FORBID)?;
+        for index in std::mem::take(&mut self.work.floats) {
+            self.float(index, &regions, false, Migration::FORBID)?;
         }
 
         distribute(self, regions, balancing_target)
@@ -464,11 +466,15 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
     /// particular flow event, and [`Migration::FORBID`] elsewhere.
     pub fn float<M: Copy>(
         &mut self,
-        placed: &'b PlacedChild<'a>,
+        index: usize,
         regions: &Regions,
         clearance: bool,
         migration: Migration<M>,
     ) -> Result<(), FloatStop<M>> {
+        let Child::Placed(placed) = &self.cx.children[index] else {
+            unreachable!("child is not a placed element");
+        };
+
         // If the float is already processed, skip it.
         let loc = placed.location();
         if self.skipped(loc) {
@@ -478,7 +484,7 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         // If there is already a queued float, queue this one as well. We
         // don't want to disrupt the order.
         if !self.work.floats.is_empty() {
-            self.work.floats.push(placed);
+            self.work.floats.push(index);
             return Ok(());
         }
 
@@ -489,7 +495,7 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
         };
 
         // Lay out the placed element.
-        let frame = placed.layout(self.engine, base)?;
+        let frame = placed.layout(self.engine, self.cx, base)?;
 
         // Determine the remaining space in the scope. This is exact for column
         // placement, but only an approximation for page placement.
@@ -511,7 +517,7 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
 
         // If the float doesn't fit, queue it for the next region.
         if !remaining.fits(need) && regions.may_progress() {
-            self.work.floats.push(placed);
+            self.work.floats.push(index);
             return Ok(());
         }
 
@@ -569,8 +575,8 @@ impl<'a, 'b> Composer<'a, 'b, '_, '_> {
 
         // Search for footnotes.
         let mut notes = vec![];
-        for tag in &self.work.tags {
-            let Tag::Start(elem, _) = tag else { continue };
+        for &i in &self.work.tags {
+            let Child::Tag(Tag::Start(elem, _)) = &self.cx.children[i] else { continue };
             let Some(note) = elem.to_packed::<FootnoteElem>() else { continue };
             notes.push((Abs::zero(), note.clone()));
         }
@@ -852,9 +858,9 @@ fn layout_column_separator(
 
 /// An additive list of insertions.
 #[derive(Default)]
-struct Insertions<'a, 'b> {
-    top_floats: Vec<(&'b PlacedChild<'a>, Frame)>,
-    bottom_floats: Vec<(&'b PlacedChild<'a>, Frame)>,
+struct Insertions<'a> {
+    top_floats: Vec<(&'a PlacedChild, Frame)>,
+    bottom_floats: Vec<(&'a PlacedChild, Frame)>,
     footnotes: Vec<Frame>,
     footnote_separator: Option<Frame>,
     top_size: Abs,
@@ -864,11 +870,11 @@ struct Insertions<'a, 'b> {
     skips: Vec<Location>,
 }
 
-impl<'a, 'b> Insertions<'a, 'b> {
+impl<'a> Insertions<'a> {
     /// Add a float to the top or bottom area.
     fn push_float(
         &mut self,
-        placed: &'b PlacedChild<'a>,
+        placed: &'a PlacedChild,
         frame: Frame,
         align_y: FixedAlignment,
     ) {
