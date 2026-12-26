@@ -63,6 +63,7 @@ pub fn distribute(
         target: balancing_target,
         sticky: None,
         stickable: None,
+        last: None,
     };
     let init = distributor.snapshot();
     let forced = match distributor.run() {
@@ -114,6 +115,9 @@ struct Distributor<'a, 'x, 'y, 'z> {
     /// blocks are supposed to always be in the same page as the subsequent
     /// frame, but that is impossible in that case, which is thus pathological.
     stickable: Option<bool>,
+    /// The index of the last in-flow child laid out into the region, except for
+    /// blocks that continue from the previous one.
+    last: Option<usize>,
 }
 
 /// A snapshot of the distribution state.
@@ -476,6 +480,7 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         }
 
         self.frame(step.frame, multi.align, false, true)?;
+        self.last = None;
 
         // If there's still more, save it into the `spill` and finish the
         // region.
@@ -539,6 +544,10 @@ impl<'a> Distributor<'a, '_, '_, '_> {
             // the saved stickable check for the next group of sticky blocks.
             self.sticky = None;
             self.stickable = None;
+        }
+
+        if !frame.is_empty() {
+            self.last = Some(self.composer.work.cursor);
         }
 
         // Push an item for the frame.
@@ -607,6 +616,21 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         Ok(())
     }
 
+    /// Whether in-flow content follows in the flow.
+    fn follows(&self) -> bool {
+        self.composer.cx.children[self.composer.work.cursor..]
+            .iter()
+            .any(|child| {
+                matches!(child, Child::Line(_) | Child::Single(_) | Child::Multi(_))
+            })
+    }
+
+    /// Whether the last child is a block that continues in the next region.
+    fn continues(&self) -> bool {
+        let spill = self.composer.work.spill.as_ref().map(|spill| spill.index);
+        spill.is_some() && spill == self.last
+    }
+
     /// Arranges the produced items into an output frame.
     ///
     /// This performs alignment and resolves fractional spacing and blocks.
@@ -623,10 +647,13 @@ impl<'a> Distributor<'a, '_, '_, '_> {
             // Restore the initial state of all items are migratable.
             self.restore(init);
         } else {
-            // If we ended on a sticky block, but are not yet at the end of
-            // the flow, restore the saved checkpoint to move the sticky
-            // suffix to the next region.
-            if let Some(snapshot) = self.sticky.take() {
+            // If we ended on a sticky block, but are not yet at the end of the
+            // flow, restore the saved checkpoint to move the sticky suffix to
+            // the next region. A block that continues there without anything
+            // following it has nothing to stick to, so it stays.
+            if let Some(snapshot) = self.sticky.take()
+                && (self.follows() || !self.continues())
+            {
                 self.restore(snapshot);
             }
         }

@@ -62,6 +62,9 @@ c993acad099423d8193cbe9f8052d89e block-multiple-pages
 f98a3722ee4445ff9af65fd87a79385d block-sticky
 698fe05f2e4327ac8c45118f79d746b1 block-sticky-alone
 6141b30d35a16f508ef1572fd8a05e50 block-sticky-breakable
+5022bbe02c4a76534397c343d6e97588 block-sticky-breakable-continues
+ff964dd7be17edc8a20d2690629fdb38 block-sticky-breakable-last
+2a503d256efa12c47d3bb47fbd8c309b block-sticky-breakable-moves
 d79d2be2d52ae40c7e51df655c2dfcf4 block-sticky-colbreak
 ee64bf3aa4adc633f4435cb2a142cc5d block-sticky-many
 53f3077ff3d1349081281932240e05b1 box

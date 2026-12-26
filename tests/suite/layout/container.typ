@@ -235,6 +235,28 @@ C
 #block(sticky: true, lines(4))
 E
 
+--- block-sticky-breakable-continues paged ---
+// A sticky breakable block that continues in the next region doesn't move to
+// it as a whole: Only its last frame sticks to what follows (#6924).
+#set page(height: 80pt)
+#block(breakable: false, height: 15pt, width: 100%, fill: gray)
+#block(sticky: true, height: 100pt, width: 100%, fill: green)
+
+--- block-sticky-breakable-last paged ---
+// The same if it would fit into the next region as a whole, since nothing
+// follows it to stick to (#6924).
+#set page(height: 80pt)
+#block(breakable: false, height: 15pt, width: 100%, fill: gray)
+#block(sticky: true, height: 60pt, width: 100%, fill: green)
+
+--- block-sticky-breakable-moves paged ---
+// A sticky breakable block that would fit into the next region as a whole
+// still moves there together with what follows instead of breaking.
+#set page(height: 80pt)
+#lines(3)
+#block(sticky: true, stroke: red)[X #parbreak() Y]
+After
+
 --- box-clip-rect paged ---
 // Test box clipping with a rectangle
 Hello #box(width: 1em, height: 1em, clip: false)[#rect(width: 3em, height: 3em, fill: red)]
