@@ -18,9 +18,9 @@ use typst_library::engine::Engine;
 use typst_library::foundations::{NativeElement, Packed, Resolve, Style, StyleChain};
 use typst_library::introspection::{Counter, Locator};
 use typst_library::layout::{
-    Abs, AlignElem, Axes, BlockElem, Em, FixedAlignment, Fragment, Frame, InlineItem,
-    MultiState, MultiStep, OuterHAlignment, Point, Region, Regions, Size,
-    SpecificAlignment, VAlignment,
+    Abs, AlignElem, Axes, BlockElem, Em, FixedAlignment, Frame, InlineItem, MultiState,
+    MultiStep, OuterHAlignment, Point, Region, Regions, Size, SpecificAlignment,
+    VAlignment,
 };
 use typst_library::math::ir::{
     BoxItem, ExternalItem, MathComponent, MathItem, MathKind, MathProperties, MathmlItem,
@@ -46,7 +46,7 @@ use self::run::{MathFragmentsExt, MathRun, MathRunFrameBuilder, layout_multiline
 use self::scripts::{layout_primes, layout_scripts};
 use self::table::layout_table;
 use self::text::{layout_glyph, layout_number, layout_text};
-use crate::flow::layout_upfront;
+use crate::flow::Unique;
 
 /// Layout an inline equation (in a paragraph).
 #[typst_macros::time(span = elem.span())]
@@ -103,7 +103,47 @@ pub fn layout_equation_inline(
     Ok(items)
 }
 
-/// Layout a block-level equation (in a flow).
+/// Layout the rows of a block-level equation, disregarding the regions' heights.
+fn layout_equation_rows(
+    elem: &Packed<EquationElem>,
+    engine: &mut Engine,
+    locator: Locator,
+    styles: StyleChain,
+    regions: Regions,
+) -> SourceResult<MathRunFrameBuilder> {
+    let span = elem.span();
+    let font = get_font(engine.world, styles, span)?;
+    warn_non_math_font(&font, engine, span);
+
+    let scale_style = style_for_script_scale(&font);
+    let styles = styles.chain(&scale_style);
+
+    let arenas = Arenas::default();
+    let item = resolve_equation(elem, engine, locator, &arenas, styles)?;
+
+    let mut ctx = MathContext::new(engine, regions.base(), font.clone());
+    if let MathItem::Component(MathComponent {
+        kind: MathKind::Multiline(multi),
+        styles,
+        ..
+    }) = item
+    {
+        layout_multiline(&multi, &mut ctx, styles)
+    } else {
+        Ok(ctx.layout_into_fragments(&item, styles)?.into_frame().into())
+    }
+}
+
+/// Where a block-level equation continues after a region.
+#[derive(Hash)]
+struct EquationState {
+    /// The rows of the laid out equation.
+    equation: Unique<MathRunFrameBuilder>,
+    /// The index of the next row.
+    row: usize,
+}
+
+/// Layout a block-level equation (in a flow), one region at a time.
 #[typst_macros::time(span = elem.span())]
 pub fn layout_equation_block(
     elem: &Packed<EquationElem>,
@@ -113,122 +153,67 @@ pub fn layout_equation_block(
     regions: Regions,
     state: Option<&MultiState>,
 ) -> SourceResult<MultiStep> {
-    layout_upfront(regions, state, |regions| {
-        layout_equation_regions(elem, engine, locator, styles, regions)
-    })
-}
-
-/// Layout a block-level equation into all regions.
-fn layout_equation_regions(
-    elem: &Packed<EquationElem>,
-    engine: &mut Engine,
-    locator: Locator,
-    styles: StyleChain,
-    regions: Regions,
-) -> SourceResult<Fragment> {
     assert!(elem.block.get(styles));
 
-    let span = elem.span();
-    let font = get_font(engine.world, styles, span)?;
-    warn_non_math_font(&font, engine, span);
-
-    let scale_style = style_for_script_scale(&font);
-    let styles = styles.chain(&scale_style);
-
-    let arenas = Arenas::default();
-    let item = resolve_equation(elem, engine, locator.relayout(), &arenas, styles)?;
-
-    let mut ctx = MathContext::new(engine, regions.base(), font.clone());
-    let full_equation_builder = if let MathItem::Component(MathComponent {
-        kind: MathKind::Multiline(multi),
-        styles,
-        ..
-    }) = item
-    {
-        layout_multiline(&multi, &mut ctx, styles)?
-    } else {
-        ctx.layout_into_fragments(&item, styles)?.into_frame().into()
+    let (equation, start) = match state.map(MultiState::get::<EquationState>) {
+        Some(state) => (state.equation.clone(), state.row),
+        None => {
+            let locator = locator.relayout();
+            let equation = layout_equation_rows(elem, engine, locator, styles, regions)?;
+            (Unique::new(equation), 0)
+        }
     };
-    let width = full_equation_builder.size.x;
 
-    let equation_builders = if styles.get(BlockElem::breakable) {
-        let mut rows = full_equation_builder.frames.into_iter().peekable();
-        let mut equation_builders = vec![];
-        let mut last_first_pos = Point::zero();
-        let mut regions = regions;
-
+    let rows = &equation.frames[start..];
+    let equation_builder = if styles.get(BlockElem::breakable) {
         // Keep track of the position of the first row in this region,
         // so that the offset can be reverted later.
-        while let Some(&(_, first_pos)) = rows.peek() {
-            last_first_pos = first_pos;
+        let first_pos = rows.first().map_or(Point::zero(), |&(_, pos)| pos);
 
-            let mut frames = vec![];
-            let mut height = Abs::zero();
-            while let Some((sub, pos)) = rows.peek() {
-                let mut pos = *pos;
-                pos.y -= first_pos.y;
+        let mut frames = vec![];
+        let mut height = Abs::zero();
+        for (sub, pos) in rows {
+            let mut pos = *pos;
+            pos.y -= first_pos.y;
 
-                // Finish this region if the line doesn't fit. Only do it if
-                // we placed at least one line _or_ we still have non-last
-                // regions. Crucially, we don't want to infinitely create
-                // new regions which are too small.
-                if !regions.size.y.fits(sub.height() + pos.y)
-                    && (regions.may_progress()
-                        || (regions.may_break() && !frames.is_empty()))
-                {
-                    break;
-                }
-
-                let (sub, _) = rows.next().unwrap();
-                height = height.max(pos.y + sub.height());
-                frames.push((sub, pos));
+            // Finish this region if the line doesn't fit. Only do it if
+            // we placed at least one line _or_ we still have non-last
+            // regions. Crucially, we don't want to infinitely create
+            // new regions which are too small.
+            if !regions.size.y.fits(sub.height() + pos.y)
+                && (regions.may_progress() || (regions.may_break() && !frames.is_empty()))
+            {
+                break;
             }
 
-            equation_builders
-                .push(MathRunFrameBuilder { frames, size: Size::new(width, height) });
-            regions.next();
+            height = height.max(pos.y + sub.height());
+            frames.push((sub.clone(), pos));
         }
 
-        // Append remaining rows to the equation builder of the last region.
-        if let Some(equation_builder) = equation_builders.last_mut() {
-            equation_builder.frames.extend(rows.map(|(frame, mut pos)| {
-                pos.y -= last_first_pos.y;
-                (frame, pos)
-            }));
-
-            let height = equation_builder
-                .frames
-                .iter()
-                .map(|(frame, pos)| frame.height() + pos.y)
-                .max()
-                .unwrap_or(equation_builder.size.y);
-
-            equation_builder.size.y = height;
-        }
-
-        // Ensure that there is at least one frame, even for empty equations.
-        if equation_builders.is_empty() {
-            equation_builders
-                .push(MathRunFrameBuilder { frames: vec![], size: Size::zero() });
-        }
-
-        equation_builders
+        MathRunFrameBuilder { frames, size: Size::new(equation.size.x, height) }
     } else {
-        vec![full_equation_builder]
+        MathRunFrameBuilder { frames: rows.to_vec(), size: equation.size }
     };
 
-    let Some(numbering) = elem.numbering.get_ref(styles) else {
-        let frames = equation_builders
-            .into_iter()
-            .map(MathRunFrameBuilder::build_aligned)
-            .collect();
-        return Ok(Fragment::frames(frames));
+    let placed = equation_builder.frames.len();
+    let next = (placed < rows.len()).then(|| {
+        MultiState::new(EquationState { equation: equation.clone(), row: start + placed })
+    });
+
+    // Don't number empty regions, but do number empty equations.
+    let Some(numbering) = elem
+        .numbering
+        .get_ref(styles)
+        .as_ref()
+        .filter(|_| placed > 0 || next.is_none())
+    else {
+        return Ok(MultiStep { frame: equation_builder.build_aligned(), next });
     };
 
     let pod = Region::new(regions.base(), Axes::splat(false));
     let counter = Counter::of(EquationElem::ELEM)
-        .display_at(engine, elem.location().unwrap(), styles, numbering, span)?
-        .spanned(span);
+        .display_at(engine, elem.location().unwrap(), styles, numbering, elem.span())?
+        .spanned(elem.span());
     let mut locator = locator.split();
     let number = crate::layout_frame(engine, &counter, locator.next(&()), styles, pod)?;
 
@@ -241,27 +226,16 @@ fn layout_equation_regions(
         SpecificAlignment::Both(h, v) => SpecificAlignment::Both(h, v),
     };
 
-    // Add equation numbers to each equation region.
-    let region_count = equation_builders.len();
-    let frames = equation_builders
-        .into_iter()
-        .map(|builder| {
-            if builder.frames.is_empty() && region_count > 1 {
-                // Don't number empty regions, but do number empty equations.
-                return builder.build_aligned();
-            }
-            add_equation_number(
-                builder,
-                number.clone(),
-                number_align.resolve(styles),
-                styles.get(AlignElem::alignment).resolve(styles).x,
-                regions.size.x,
-                full_number_width,
-            )
-        })
-        .collect();
-
-    Ok(Fragment::frames(frames))
+    // Add the equation number to each equation region.
+    let frame = add_equation_number(
+        equation_builder,
+        number,
+        number_align.resolve(styles),
+        styles.get(AlignElem::alignment).resolve(styles).x,
+        regions.size.x,
+        full_number_width,
+    );
+    Ok(MultiStep { frame, next })
 }
 
 fn add_equation_number(
