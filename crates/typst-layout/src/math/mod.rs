@@ -18,9 +18,9 @@ use typst_library::engine::Engine;
 use typst_library::foundations::{NativeElement, Packed, Resolve, Style, StyleChain};
 use typst_library::introspection::{Counter, Locator};
 use typst_library::layout::{
-    Abs, AlignElem, Axes, BlockElem, Em, FixedAlignment, Frame, InlineItem, MultiState,
-    MultiStep, OuterHAlignment, Point, Region, Regions, Size, SpecificAlignment,
-    VAlignment,
+    Abs, AlignElem, Axes, BlockElem, BreakCost, Em, FixedAlignment, Frame, InlineItem,
+    MultiState, MultiStep, OuterHAlignment, Point, Region, Regions, Size,
+    SpecificAlignment, VAlignment,
 };
 use typst_library::math::ir::{
     BoxItem, ExternalItem, MathComponent, MathItem, MathKind, MathProperties, MathmlItem,
@@ -200,6 +200,13 @@ pub fn layout_equation_block(
         MultiState::new(EquationState { equation: equation.clone(), row: start + placed })
     });
 
+    // The space that is left unused if the equation breaks between its rows.
+    let mut cost = BreakCost::default();
+    if next.is_some() {
+        let unused = regions.size.y - equation_builder.size.y;
+        cost.soft = crate::flow::underfull(unused, regions.full);
+    }
+
     // Don't number empty regions, but do number empty equations.
     let Some(numbering) = elem
         .numbering
@@ -207,7 +214,11 @@ pub fn layout_equation_block(
         .as_ref()
         .filter(|_| placed > 0 || next.is_none())
     else {
-        return Ok(MultiStep { frame: equation_builder.build_aligned(), next });
+        return Ok(MultiStep {
+            frame: equation_builder.build_aligned(),
+            next,
+            cost,
+        });
     };
 
     let pod = Region::new(regions.base(), Axes::splat(false));
@@ -235,7 +246,7 @@ pub fn layout_equation_block(
         regions.size.x,
         full_number_width,
     );
-    Ok(MultiStep { frame, next })
+    Ok(MultiStep { frame, next, cost })
 }
 
 fn add_equation_number(

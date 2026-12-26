@@ -6,8 +6,8 @@ use typst_library::engine::Engine;
 use typst_library::foundations::{Packed, Resolve, StyleChain};
 use typst_library::introspection::Locator;
 use typst_library::layout::{
-    Abs, Axes, BlockBody, BlockElem, Frame, FrameKind, MultiState, MultiStep, Region,
-    Regions, Rel, Sides, Size, Sizing,
+    Abs, Axes, BlockBody, BlockElem, BreakCost, Frame, FrameKind, MultiState, MultiStep,
+    Region, Regions, Rel, Sides, Size, Sizing,
 };
 use typst_library::visualize::Stroke;
 use typst_utils::Numeric;
@@ -154,7 +154,7 @@ pub fn layout_multi_block(
         None => {
             let more = pod.expand.y && !pod.backlog.is_empty();
             let next = more.then(|| MultiState::new(()));
-            Ok(MultiStep { frame: Frame::hard(Size::zero()), next })
+            Ok(MultiStep::new(Frame::hard(Size::zero()), next))
         }
 
         // If we have content as our body, just layout it.
@@ -168,7 +168,7 @@ pub fn layout_multi_block(
         Some(BlockBody::SingleLayouter(callback)) => {
             let pod = Region::new(pod.base(), pod.expand);
             let frame = callback.call(engine, locator.relayout(), styles, pod)?;
-            Ok(MultiStep { frame, next: None })
+            Ok(MultiStep::new(frame, None))
         }
 
         // If we have a child that wants to layout with full region access,
@@ -200,7 +200,7 @@ pub fn layout_multi_block(
     if state.is_none()
         && !pod.expand.x
         && matches!(body, Some(BlockBody::Content(_)))
-        && let Ok(MultiStep { frame, next: Some(_) }) = &result
+        && let Ok(MultiStep { frame, next: Some(_), .. }) = &result
     {
         let infinite = Region::new(Size::new(pod.size.x, Abs::inf()), Axes::splat(false));
         let infinite = Regions { full: pod.full, ..infinite.into() };
@@ -215,7 +215,7 @@ pub fn layout_multi_block(
         }
     }
 
-    let MultiStep { mut frame, next } = result?;
+    let MultiStep { mut frame, next, cost } = result?;
     engine.commit(sink);
 
     // Prepare fill and stroke.
@@ -284,7 +284,7 @@ pub fn layout_multi_block(
         width: consistent_width,
     });
 
-    Ok(BlockStep { frame, next, orphan, empty, vacant })
+    Ok(BlockStep { frame, cost, next, orphan, empty, vacant })
 }
 
 /// Where a breakable block continues.
@@ -303,6 +303,8 @@ pub struct BlockState {
 pub struct BlockStep {
     /// The frame for the region.
     pub frame: Frame,
+    /// What the breaks in the frame cost.
+    pub cost: BreakCost,
     /// Where the block continues, if it does.
     pub next: Option<BlockState>,
     /// Whether this is the first frame and holds nothing of the body, although

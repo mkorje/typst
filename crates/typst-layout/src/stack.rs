@@ -5,8 +5,8 @@ use typst_library::engine::Engine;
 use typst_library::foundations::{Content, Packed, Resolve, StyleChain, StyledElem};
 use typst_library::introspection::{Locator, SplitLocator};
 use typst_library::layout::{
-    Abs, AlignElem, Axes, Axis, Dir, FixedAlignment, Fr, Frame, HElem, MultiState,
-    MultiStep, Point, Regions, Size, Spacing, StackChild, StackElem, VElem,
+    Abs, AlignElem, Axes, Axis, BreakCost, Dir, FixedAlignment, Fr, Frame, HElem,
+    MultiState, MultiStep, Point, Regions, Size, Spacing, StackChild, StackElem, VElem,
 };
 use typst_syntax::Span;
 use typst_utils::{Get, Numeric};
@@ -212,6 +212,8 @@ struct StackLayouter<'a> {
     /// Already layouted items whose exact positions are not yet known due to
     /// fractional spacing.
     items: Vec<StackItem>,
+    /// What the breaks in the region cost.
+    cost: BreakCost,
 }
 
 /// A prepared item in a stack layout.
@@ -251,6 +253,7 @@ impl<'a> StackLayouter<'a> {
             used: GenericSize::zero(),
             fr: Fr::zero(),
             items: vec![],
+            cost: BreakCost::default(),
         }
     }
 
@@ -359,6 +362,7 @@ impl<'a> StackLayouter<'a> {
         self.used.cross.set_max(generic_size.cross);
 
         self.items.push(StackItem::Frame(step.frame, align));
+        self.cost += step.cost;
 
         match step.next {
             Some(next) => ControlFlow::Break(Some(next)),
@@ -427,7 +431,7 @@ impl<'a> StackLayouter<'a> {
             }
         }
 
-        Ok(MultiStep { frame: output, next })
+        Ok(MultiStep { frame: output, next, cost: self.cost })
     }
 }
 

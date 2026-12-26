@@ -1,6 +1,7 @@
 //! Layout of content into a [`Frame`] or [`Fragment`].
 
 mod block;
+mod choice;
 mod collect;
 mod compose;
 mod distribute;
@@ -35,10 +36,12 @@ use typst_library::{Library, World};
 use typst_utils::{LazyHash, NonZeroExt, Numeric, Protected};
 
 use self::block::{BlockState, BlockStep, layout_multi_block, layout_single_block};
+pub(crate) use self::choice::underfull;
+use self::choice::{Choice, Outcome, choose, cost};
 use self::collect::{
     Child, LineChild, MultiChild, MultiSpill, PlacedChild, SingleChild, collect,
 };
-use self::compose::{FootnoteSpill, compose};
+use self::compose::FootnoteSpill;
 
 /// Lays out content into a single region, producing a single frame.
 pub fn layout_frame(
@@ -169,12 +172,12 @@ fn layout_step(
         styles,
         locator: locator.relayout(),
     };
-    let frame =
-        compose(&mut engine, &mut state.work, &cx, &config, locator.relayout(), regions)?;
+    let (frame, cost) =
+        choose(&mut engine, &mut state.work, &cx, &config, locator.relayout(), regions)?;
 
     let done = state.work.done() && (!regions.expand.y || regions.backlog.is_empty());
     let next = (!done).then(|| MultiState::new(state));
-    Ok(MultiStep { frame, next })
+    Ok(MultiStep { frame, next, cost })
 }
 
 /// Lays out the regions after the first one of a multi-region layouter, given
@@ -193,7 +196,7 @@ pub fn peek_remaining(
         let mut frames = vec![];
         while let Some(current) = state.take() {
             regions.next();
-            let MultiStep { frame, next } = step(engine, regions, &current)?;
+            let MultiStep { frame, next, .. } = step(engine, regions, &current)?;
             state = next.filter(|_| !stop(&frame));
             frames.push(frame);
         }
@@ -419,7 +422,8 @@ pub fn layout_flow<'a>(
 
     // This loop runs once per region produced by the flow layout.
     loop {
-        let frame = compose(engine, &mut work, &cx, &config, locator.next(&()), regions)?;
+        let (frame, _) =
+            choose(engine, &mut work, &cx, &config, locator.next(&()), regions)?;
         finished.push(frame);
 
         // Terminate the loop when everything is processed, though draining the

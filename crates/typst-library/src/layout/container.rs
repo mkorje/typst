@@ -1,6 +1,7 @@
 use std::any::{Any, TypeId};
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
+use std::ops::AddAssign;
 use std::sync::Arc;
 
 use crate::diag::{HintedStrResult, SourceResult, bail};
@@ -446,6 +447,9 @@ impl BlockElem {
     /// breaks. Then, continuing a state with any regions neither loses nor
     /// duplicates content, and the caller is free to lay out a region again
     /// with better predictions.
+    ///
+    /// Each step also reports what the breaks in its frame cost, including
+    /// those in the frames of its children (see [`BreakCost`]).
     #[expect(clippy::type_complexity)]
     pub fn multi_layouter<T: NativeElement>(
         captured: Packed<T>,
@@ -540,6 +544,49 @@ pub struct MultiStep {
     pub frame: Frame,
     /// The layouter's state for the next region, if it continues.
     pub next: Option<MultiState>,
+    /// What the breaks in the frame cost.
+    pub cost: BreakCost,
+}
+
+impl MultiStep {
+    /// A step whose breaks cost nothing.
+    pub fn new(frame: Frame, next: Option<MultiState>) -> Self {
+        Self { frame, next, cost: BreakCost::default() }
+    }
+}
+
+/// What it costs that content breaks across regions where it does.
+///
+/// There is often more than one way to break the content of a region: For
+/// example, a flow can move a heading to the next region together with what
+/// follows it, or leave it behind. Each flow decides this for itself, one
+/// region at a time, by comparing costs.
+///
+/// Costs are compared lexicographically: first by penalties for breaks that
+/// violate a preference, like widows, orphans, and sticky blocks that don't
+/// stick, and only then by soft costs, like unused space. So a layout never
+/// trades a violation for space.
+#[derive(Debug, Default, Copy, Clone, PartialEq)]
+pub struct BreakCost {
+    /// Penalties for breaks that violate a preference.
+    pub penalty: f64,
+    /// Soft costs, like unused space.
+    pub soft: f64,
+}
+
+impl BreakCost {
+    /// Orders costs. They are rounded to whole units, so that tiny differences
+    /// don't decide.
+    pub fn rank(self) -> (i64, i64) {
+        (self.penalty.round() as i64, self.soft.round() as i64)
+    }
+}
+
+impl AddAssign for BreakCost {
+    fn add_assign(&mut self, other: Self) {
+        self.penalty += other.penalty;
+        self.soft += other.soft;
+    }
 }
 
 impl Default for BlockBody {

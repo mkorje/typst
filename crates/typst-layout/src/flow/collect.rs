@@ -20,7 +20,8 @@ use typst_library::{Library, World};
 use typst_utils::{LazyHash, Protected, SliceExt};
 
 use super::{
-    BlockState, BlockStep, FlowCx, FlowMode, layout_multi_block, layout_single_block,
+    BlockState, BlockStep, FlowCx, FlowMode, cost, layout_multi_block,
+    layout_single_block,
 };
 use crate::inline::ParSituation;
 use crate::modifiers::layout_and_modify;
@@ -232,7 +233,18 @@ impl<'a> Collector<'a, '_, '_> {
                 frame.height()
             };
 
-            self.output.push(Child::Line(LineChild { frame, align, need }));
+            // Breaking before the second line leaves an orphan, and breaking
+            // before the last one a widow.
+            let mut penalty = 0.0;
+            if prevent_orphans && i == 1 {
+                penalty += costs.orphan().get() * cost::WIDOW_ORPHAN;
+            }
+            if prevent_widows && i >= 1 && i + 1 == len {
+                penalty += costs.widow().get() * cost::WIDOW_ORPHAN;
+            }
+
+            self.output
+                .push(Child::Line(LineChild { frame, align, need, penalty }));
         }
     }
 
@@ -389,6 +401,9 @@ pub struct LineChild {
     pub frame: Frame,
     pub align: Axes<FixedAlignment>,
     pub need: Abs,
+    /// The cost of breaking the region before this line, which leaves an
+    /// orphan before it or a widow after it.
+    pub penalty: f64,
 }
 
 /// A child that encapsulates a prepared unbreakable block.

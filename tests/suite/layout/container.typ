@@ -257,6 +257,57 @@ E
 #block(sticky: true, stroke: red)[X #parbreak() Y]
 After
 
+--- block-sticky-break-early paged ---
+// A sticky breakable block that ends in its region while what follows doesn't
+// fit there breaks earlier, so that its last lines move on together with what
+// follows (#6546).
+#set page(height: 80pt)
+#block(sticky: true, lines(4))
+#block(breakable: false)[#line(length: 100%) Author]
+
+--- block-sticky-break-early-nested paged ---
+// Like above, inside a breakable block: The owner of the regions decides the
+// choices of nested flows, too.
+#set page(height: 80pt)
+#block(breakable: true)[
+  #block(sticky: true, lines(4))
+  #block(breakable: false)[#line(length: 100%) Author]
+]
+
+--- block-sticky-break-early-columns paged ---
+// Like above, inside columns.
+#set page(height: 80pt)
+#columns(1)[
+  #block(sticky: true, lines(4))
+  #block(breakable: false)[#line(length: 100%) Author]
+]
+
+--- block-sticky-useless-migration paged ---
+// A sticky block migrates to the next page although the block after it doesn't
+// fit there either. That leaves a page with nothing but the sticky block, but
+// a page is broken without knowing how the next one turns out.
+#set page(height: 80pt)
+#lines(3)
+#block(sticky: true)[Sticky]
+#block(breakable: false, height: 55pt, width: 100%, fill: aqua)
+After
+
+--- block-sticky-useless-migration-table paged ---
+// The same for a table whose first row doesn't fit with the heading.
+#set page(height: 80pt)
+#lines(3)
+= Heading
+#table(rows: 55pt, columns: 1fr, [A], [B])
+
+--- block-sticky-useless-migration-columns paged ---
+// The columns of a page are broken together. So here, the sticky block doesn't
+// migrate, since it wouldn't be attached to anything in the next column.
+#set page(height: 80pt, columns: 2)
+#lines(3)
+#block(sticky: true)[Sticky]
+#block(breakable: false, height: 55pt, width: 100%, fill: aqua)
+After
+
 --- box-clip-rect paged ---
 // Test box clipping with a rectangle
 Hello #box(width: 1em, height: 1em, clip: false)[#rect(width: 3em, height: 3em, fill: red)]

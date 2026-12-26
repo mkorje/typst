@@ -425,6 +425,19 @@ Foot #footnote[foot] \ foot
 
 Foot #footnote[foot] \ foot
 
+--- issue-5314-footnote-sticky-block paged ---
+// The headings, their entries and the block don't fit on one page together.
+// The headings stay with the block, and their entries come after them.
+#set page(width: 10cm, height: 6.3cm, margin: 0.8cm)
+
+#box(height: 0cm)[a]
+
+= a #footnote[abc]
+
+= b #footnote[dominoes]
+
+#block(breakable: false, width: 100%, height: 3cm, fill: aqua)
+
 --- issue-5314-footnote-table-cell paged ---
 // The footnote is in the first row of a table that moves to the next page.
 #set page(height: 200pt, width: 150pt)

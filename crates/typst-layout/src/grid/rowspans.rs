@@ -166,6 +166,7 @@ impl GridLayouter<'_> {
             is_being_repeated,
             state,
         )?;
+        self.add_cell_cost(step.cost);
         rowspan_data.state = step.next;
 
         // At first, we draw the rowspan starting at its expected vertical

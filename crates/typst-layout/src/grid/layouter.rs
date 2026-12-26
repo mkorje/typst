@@ -10,8 +10,8 @@ use typst_library::layout::grid::resolve::{
 };
 use typst_library::layout::resolve::Entry;
 use typst_library::layout::{
-    Abs, Axes, Dir, Fr, Frame, FrameItem, Length, MultiState, MultiStep, Point, Region,
-    Regions, Rel, Size, Sizing,
+    Abs, Axes, BreakCost, Dir, Fr, Frame, FrameItem, Length, MultiState, MultiStep,
+    Point, Region, Regions, Rel, Size, Sizing,
 };
 use typst_library::text::TextElem;
 use typst_library::visualize::Geometry;
@@ -53,6 +53,8 @@ pub struct GridLayouter<'a> {
     pub(super) region: usize,
     /// The current region, once it is finished. Then, layout stops.
     finished: Option<FinishedRegion>,
+    /// What the breaks in the current region cost.
+    cost: BreakCost,
     /// The next row to lay out.
     y: usize,
     /// Whether the region was finished before anything of row `y` was placed,
@@ -345,6 +347,7 @@ impl<'a> GridLayouter<'a> {
             rowspans: vec![],
             region: 0,
             finished: None,
+            cost: BreakCost::default(),
             y: 0,
             retry: false,
             skipped: false,
@@ -523,8 +526,9 @@ impl<'a> GridLayouter<'a> {
             self.finished.take().unwrap();
         self.render_fills_strokes(&mut frame, &rows, &header_rows, last);
 
+        let cost = self.cost;
         let next = (!last).then(|| MultiState::new(self.into_state()));
-        Ok(MultiStep { frame, next })
+        Ok(MultiStep { frame, next, cost })
     }
 
     /// Layout a row with a certain initial state, returning the final state.
@@ -1373,7 +1377,7 @@ impl<'a> GridLayouter<'a> {
             }
 
             pod.size.x = cell.width;
-            let MultiStep { frame, next } =
+            let MultiStep { frame, next, .. } =
                 self.layout_pending_cell(engine, y, cell, pod, cell.measure.as_ref())?;
 
             if can_skip
@@ -1449,7 +1453,7 @@ impl<'a> GridLayouter<'a> {
             }
 
             pod.size.x = cell.width;
-            let MultiStep { frame, next } =
+            let MultiStep { frame, next, cost } =
                 self.layout_pending_cell(engine, y, cell, pod, cell.output.as_ref())?;
             let mut pos = Point::with_x(cell.dx);
             if self.is_rtl {
@@ -1459,6 +1463,7 @@ impl<'a> GridLayouter<'a> {
                 pos.x = self.width - (cell.dx + cell.width);
             }
             output.push_frame(pos, frame);
+            self.add_cell_cost(cost);
             cell.output = next;
         }
 
@@ -1483,6 +1488,13 @@ impl<'a> GridLayouter<'a> {
         let locator = self.cell_locator(Axes::new(cell.x, y), 0);
         let cell = self.grid.cell(cell.x, y).unwrap();
         layout_cell(cell, engine, locator, self.styles, pod, false, state)
+    }
+
+    /// Adds the cost of the breaks in a cell to that of the region. The space
+    /// that the cell leaves unused isn't unused in the region, which measures
+    /// that itself.
+    pub(super) fn add_cell_cost(&mut self, cost: BreakCost) {
+        self.cost += BreakCost { soft: 0.0, ..cost };
     }
 
     /// Measure the regions sizes of an auto row. The option is always `Some(_)`
@@ -1863,6 +1875,12 @@ impl<'a> GridLayouter<'a> {
                 Row::Frame(frame, _, _) => used += frame.height(),
                 Row::Fr(v, _, _) => fr += *v,
             }
+        }
+
+        // The space that is left unused if the grid breaks between its rows.
+        if !last && fr.is_zero() && self.current.initial.y.is_finite() {
+            let unused = self.current.initial.y - used;
+            self.cost.soft += crate::flow::underfull(unused, self.regions.full);
         }
 
         // Determine the size of the grid in this region, expanding fully if

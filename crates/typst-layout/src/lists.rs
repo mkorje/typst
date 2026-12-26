@@ -735,6 +735,6 @@ impl<'a> ItemLayouter<'a> {
                 body,
             })
         });
-        MultiStep { frame, next }
+        MultiStep { frame, next, cost: body.cost }
     }
 }

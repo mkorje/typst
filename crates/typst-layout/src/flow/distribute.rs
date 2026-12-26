@@ -9,7 +9,8 @@ use typst_utils::Numeric;
 
 use super::compose::{Composer, InsertionStop, Migration, Origin, RelayoutStop};
 use super::{
-    BlockStep, Child, LineChild, MultiChild, MultiSpill, PlacedChild, SingleChild, Work,
+    BlockStep, Child, Choice, LineChild, MultiChild, MultiSpill, Outcome, PlacedChild,
+    SingleChild, Work, cost,
 };
 
 /// A control flow event during distribution.
@@ -66,6 +67,7 @@ pub fn distribute(
         sticky: None,
         stickable: None,
         last: None,
+        outcome: Outcome::default(),
     };
     let init = distributor.snapshot();
     let forced = match distributor.run() {
@@ -75,9 +77,7 @@ pub fn distribute(
         Err(Stop::Error(error)) => return Err(RelayoutStop::Error(error)),
     };
     let region = Region::new(regions.size, regions.expand);
-    distributor
-        .finalize(region, init, forced)
-        .map_err(RelayoutStop::Error)
+    distributor.finalize(region, init, forced)
 }
 
 /// State for distribution.
@@ -120,6 +120,8 @@ struct Distributor<'a, 'x, 'y, 'z> {
     /// The index of the last in-flow child laid out into the region, except for
     /// blocks that continue from the previous one.
     last: Option<usize>,
+    /// What the region's breaks cost and the choices made in it.
+    outcome: Outcome,
 }
 
 /// A snapshot of the distribution state.
@@ -127,6 +129,7 @@ struct DistributionSnapshot {
     work: Work,
     items: usize,
     used: Size,
+    outcome: Outcome,
 }
 
 /// A laid out item in a distribution.
@@ -173,6 +176,9 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         // or no children are left.
         let children = self.composer.cx.children;
         while let Some(index) = self.composer.work.head() {
+            if self.composer.revised(Choice::CutBefore(index)) {
+                return Err(Stop::Finish(Finish::Soft));
+            }
             self.child(&children[index], index)?;
             self.composer.work.advance();
         }
@@ -351,6 +357,11 @@ impl<'a> Distributor<'a, '_, '_, '_> {
                 .is_none_or(|target| target.fits(self.used.y))
     }
 
+    /// Whether the amount fits into the next region.
+    fn fits_next(&self, amount: Abs) -> bool {
+        self.regions.iter().nth(1).is_some_and(|region| region.y.fits(amount))
+    }
+
     /// Processes a line of a paragraph.
     fn line(&mut self, line: &'a LineChild) -> Result<(), Stop> {
         // If the line doesn't fit and a followup region may improve things,
@@ -363,14 +374,12 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         // following lines grouped by widow/orphan prevention, does not fit into
         // the current region, but does fit into the next region, finish the
         // region.
-        if !self.fits(line.need)
-            && self
-                .regions
-                .iter()
-                .nth(1)
-                .is_some_and(|region| region.y.fits(line.need))
-        {
-            return Err(Stop::Finish(Finish::Soft));
+        if !self.fits(line.need) && self.fits_next(line.need) {
+            let choice = Choice::NeedBreak(self.composer.work.cursor);
+            if !self.composer.revised(choice) {
+                self.choose(choice);
+                return Err(Stop::Finish(Finish::Soft));
+            }
         }
 
         self.frame(line.frame.clone(), line.align, false, Origin::Atomic, line.need)
@@ -437,6 +446,7 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         let need = step.frame.height();
         let origin = Origin::Breakable(index);
         self.frame(step.frame, multi.align, multi.sticky, origin, need)?;
+        self.outcome.cost += step.cost;
 
         // If the block didn't fully fit into the current region, save it into
         // the `spill` and finish the region.
@@ -481,6 +491,7 @@ impl<'a> Distributor<'a, '_, '_, '_> {
 
         let need = step.frame.height();
         self.frame(step.frame, multi.align, false, Origin::Breakable(index), need)?;
+        self.outcome.cost += step.cost;
         self.last = None;
 
         // If there's still more, save it into the `spill` and finish the
@@ -507,7 +518,7 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         let mut cuts = spill.map(|spill| spill.cuts.clone()).unwrap_or_default();
         let mut shorter = pod;
 
-        if let Some(cut) = self.composer.cut_of(index) {
+        if let Some((cut, choices)) = self.composer.cut_of(index) {
             // The block should break before a footnote reference. It does so
             // unless that loses the references before it, or nothing of the
             // block would then be left in the region, although moving on
@@ -532,9 +543,23 @@ impl<'a> Distributor<'a, '_, '_, '_> {
             let step = step?;
             if cut.keeps(&step.frame) && (!whole || !step.empty) {
                 self.composer.engine.commit(sink);
+                choices.into_iter().for_each(|choice| self.choose(choice));
                 if whole {
                     cuts.push(cut.note);
                 }
+                return Ok((step, cuts));
+            }
+        } else if self.composer.revised(Choice::CutInside(index)) {
+            // The block should break earlier. Lay it out with a little less
+            // height than its last line took, unless it then doesn't break or
+            // holds nothing in this region.
+            let (full, _) = self
+                .composer
+                .engine
+                .isolate(|engine| multi.layout(engine, cx, pod, state));
+            shorter.size.y.set_min(full?.frame.height() - Abs::pt(0.5));
+            let step = multi.layout(self.composer.engine, cx, shorter, state)?;
+            if step.next.is_some() && !step.frame.is_empty() {
                 return Ok((step, cuts));
             }
         }
@@ -668,19 +693,77 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         Ok(())
     }
 
-    /// Whether in-flow content follows in the flow.
-    fn follows(&self) -> bool {
-        self.composer.cx.children[self.composer.work.cursor..]
-            .iter()
-            .any(|child| {
-                matches!(child, Child::Line(_) | Child::Single(_) | Child::Multi(_))
-            })
+    /// Decides how a region that doesn't end the flow ends: whether a sticky
+    /// group at its end migrates to the next region, what the break costs, and
+    /// how it could break earlier.
+    fn decide(&mut self) {
+        let children = self.composer.cx.children;
+        let rest = &children[self.composer.work.cursor..];
+
+        // Whether in-flow content follows in the flow.
+        let follows = rest.iter().any(|child| {
+            matches!(child, Child::Line(_) | Child::Single(_) | Child::Multi(_))
+        });
+
+        // Whether the last child is a block that continues in the next region.
+        let spill = self.composer.work.spill.as_ref().map(|spill| spill.index);
+        let continues = spill.is_some() && spill == self.last;
+
+        // If we ended on a sticky block, but are not yet at the end of the
+        // flow, restore the saved checkpoint to move the sticky suffix to the
+        // next region. A block that continues there without anything following
+        // it has nothing to stick to, so it stays.
+        if let Some(snapshot) = self.sticky.take()
+            && (follows || !continues)
+        {
+            let choice = Choice::Migrate(snapshot.work.cursor);
+            if !self.composer.revised(choice) {
+                self.restore(snapshot);
+                self.choose(choice);
+                return;
+            }
+        }
+
+        let Some(last) = self.last else { return };
+
+        // Breaking before a line of a paragraph may leave a widow or orphan.
+        if let Some(Child::Line(line)) = rest.first() {
+            self.outcome.cost.penalty += line.penalty;
+        }
+
+        // Sticky blocks at the end of the region don't stick to what follows
+        // them, or the last one is split.
+        if self.stickable.is_some() && follows {
+            self.outcome.cost.penalty +=
+                if continues { cost::STICKY_SPLIT } else { cost::STICKY };
+        }
+
+        // If the break violates a preference, the region could break earlier:
+        // inside of the breakable block that ended here, or before the last
+        // line if the region holds more. Moving the line on only helps if it
+        // fits into the next region with the lines that belong to it.
+        // Otherwise, the break would cost just as much there, which can't be
+        // seen from here.
+        if self.outcome.cost.penalty > 0.0 {
+            let holds_more =
+                |item: &Item| matches!(item, Item::Frame(frame, _) if !frame.is_empty());
+            match &children[last] {
+                Child::Line(line)
+                    if self.fits_next(line.need)
+                        && self.items.iter().filter(|item| holds_more(item)).count()
+                            > 1 =>
+                {
+                    self.choose(Choice::CutBefore(last));
+                }
+                Child::Multi(_) if !continues => self.choose(Choice::CutInside(last)),
+                _ => {}
+            }
+        }
     }
 
-    /// Whether the last child is a block that continues in the next region.
-    fn continues(&self) -> bool {
-        let spill = self.composer.work.spill.as_ref().map(|spill| spill.index);
-        spill.is_some() && spill == self.last
+    /// Records a choice made in the region.
+    fn choose(&mut self, choice: Choice) {
+        self.outcome.choices.push((self.composer.column, choice));
     }
 
     /// Arranges the produced items into an output frame.
@@ -691,7 +774,10 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         region: Region,
         init: DistributionSnapshot,
         forced: bool,
-    ) -> SourceResult<(Frame, Abs)> {
+    ) -> Result<(Frame, Abs), RelayoutStop> {
+        // Whether the region ends at a break that may cost something: not at
+        // the end of the flow or at an explicit break.
+        let mut open = false;
         if forced {
             // If this is the very end of the flow, flush pending tags.
             self.flush_tags();
@@ -699,15 +785,8 @@ impl<'a> Distributor<'a, '_, '_, '_> {
             // Restore the initial state of all items are migratable.
             self.restore(init);
         } else {
-            // If we ended on a sticky block, but are not yet at the end of the
-            // flow, restore the saved checkpoint to move the sticky suffix to
-            // the next region. A block that continues there without anything
-            // following it has nothing to stick to, so it stays.
-            if let Some(snapshot) = self.sticky.take()
-                && (self.follows() || !self.continues())
-            {
-                self.restore(snapshot);
-            }
+            self.decide();
+            open = true;
         }
 
         self.trim_spacing();
@@ -817,6 +896,18 @@ impl<'a> Distributor<'a, '_, '_, '_> {
             }
         }
 
+        // An open region costs the cube of the fraction of its height that is
+        // left unused. If a breakable child continues in the next region, the
+        // child measures the unused space at the end of the region instead,
+        // so that it is counted once, whether the child's frame fills the
+        // region or not.
+        if open && self.composer.work.spill.is_none() {
+            let unused = region.size.y - self.used.y;
+            self.outcome.cost.soft += super::underfull(unused, self.regions.full);
+        }
+        self.composer.outcome.cost += self.outcome.cost;
+        self.composer.outcome.choices.extend(self.outcome.choices);
+
         Ok((output, used_height_without_fr))
     }
 
@@ -831,6 +922,7 @@ impl<'a> Distributor<'a, '_, '_, '_> {
             work: self.composer.work.clone(),
             items: self.items.len(),
             used: self.used,
+            outcome: self.outcome.clone(),
         }
     }
 
@@ -839,5 +931,6 @@ impl<'a> Distributor<'a, '_, '_, '_> {
         *self.composer.work = snapshot.work;
         self.items.truncate(snapshot.items);
         self.used = snapshot.used;
+        self.outcome = snapshot.outcome;
     }
 }

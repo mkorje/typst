@@ -22,7 +22,10 @@ use typst_syntax::Span;
 use typst_utils::{NonZeroExt, Numeric};
 
 use super::distribute::distribute;
-use super::{Child, Config, FlowCx, FlowMode, LineNumberConfig, PlacedChild, Work};
+use super::{
+    Child, Choice, Config, FlowCx, FlowMode, LineNumberConfig, Outcome, PlacedChild,
+    Work, cost,
+};
 use crate::grid::is_empty_frame;
 
 /// A control flow event during layout.
@@ -170,6 +173,8 @@ pub(super) struct Cut {
     /// The footnotes referenced before this one in the child's frame. They must
     /// stay in it, since their entries may already be in the column.
     keep: Vec<Location>,
+    /// The choice to break the child, if it is one.
+    choice: Option<Choice>,
 }
 
 impl Cut {
@@ -195,6 +200,8 @@ impl Cut {
 ///
 /// To lay out the in-flow contents of individual subregions, the composer
 /// invokes [distribution](distribute()).
+///
+/// For the choices that are `revised`, the alternative is taken.
 pub(super) fn compose(
     engine: &mut Engine,
     work: &mut Work,
@@ -202,12 +209,14 @@ pub(super) fn compose(
     config: &Config,
     locator: Locator,
     regions: Regions,
-) -> SourceResult<Frame> {
+    revised: &[(usize, Choice)],
+) -> SourceResult<(Frame, Outcome)> {
     Composer {
         engine,
         cx,
         config,
         page_base: regions.base(),
+        revised,
         column: 0,
         page_insertions: Insertions::default(),
         column_insertions: Insertions::default(),
@@ -217,6 +226,7 @@ pub(super) fn compose(
         footnote_queue: vec![],
         evicted: vec![],
         cuts: vec![],
+        outcome: Outcome::default(),
     }
     .page(locator, regions)
 }
@@ -233,7 +243,9 @@ pub struct Composer<'a, 'x, 'y> {
     pub work: &'x mut Work,
     pub cx: &'x FlowCx<'a>,
     pub config: &'x Config<'x>,
-    column: usize,
+    revised: &'x [(usize, Choice)],
+    pub outcome: Outcome,
+    pub column: usize,
     page_base: Size,
     page_insertions: Insertions<'a>,
     column_insertions: Insertions<'a>,
@@ -253,12 +265,18 @@ pub struct Composer<'a, 'x, 'y> {
 
 impl Composer<'_, '_, '_> {
     /// Lay out a container/page region, including container/page insertions.
-    fn page(mut self, locator: Locator, regions: Regions) -> SourceResult<Frame> {
+    fn page(
+        mut self,
+        locator: Locator,
+        regions: Regions,
+    ) -> SourceResult<(Frame, Outcome)> {
         // This loop can restart region layout when requested to do so by a
         // `RelayoutStop::Relayout(ParentScope)`. This happens when there is a
         // parent-scoped float or when balancing columns.
         let checkpoint = self.work.clone();
         let output = loop {
+            self.outcome = Outcome::default();
+
             // Shrink the available space by the space used by page
             // insertions.
             let mut pod = regions;
@@ -274,7 +292,8 @@ impl Composer<'_, '_, '_> {
         };
         drop(checkpoint);
 
-        Ok(self.page_insertions.finalize(self.work, self.config, output, None))
+        let frame = self.page_insertions.finalize(self.work, self.config, output, None);
+        Ok((frame, self.outcome))
     }
 
     /// Lay out the inner contents of a container/page.
@@ -421,12 +440,15 @@ impl Composer<'_, '_, '_> {
         self.evicted.clear();
         self.cuts.clear();
         let checkpoint = self.work.clone();
+        let outcome = self.outcome.clone();
         let insertions = (
             self.column_insertions.clone(),
             self.footnote_spill.clone(),
             self.footnote_queue.clone(),
         );
         let (inner, used_height) = loop {
+            self.outcome = outcome.clone();
+
             // Shrink the available space by the space used by column
             // insertions.
             let mut pod = regions;
@@ -529,6 +551,7 @@ impl Composer<'_, '_, '_> {
         // when their references come up. The others come after them.
         self.footnote_queue
             .retain(|note| note.location().is_some_and(|loc| referenced.contains(&loc)));
+        self.outcome.cost.soft += cost::DEFERRED * self.footnote_queue.len() as f64;
         false
     }
 
@@ -738,6 +761,7 @@ impl Composer<'_, '_, '_> {
                     note: elem.location().unwrap(),
                     height: (*y - Abs::pt(0.5)).max(Abs::zero()),
                     keep: before.filter_map(|(_, note)| note.location()).collect(),
+                    choice: None,
                 });
             }
 
@@ -802,9 +826,10 @@ impl Composer<'_, '_, '_> {
         }
 
         // If the footnote was evicted from this column, its reference moves on
-        // with it if possible. Otherwise, the entry is queued.
+        // with it. That is a choice, whose alternative is to queue the entry.
         if self.evicted.contains(&loc) {
-            if let Some(stop) = self.move_reference(regions, evicted, cut) {
+            let choice = Some(Choice::Defer(loc));
+            if let Some(stop) = self.move_reference(regions, evicted, cut, choice) {
                 return Err(stop);
             }
             self.footnote_queue.push(elem);
@@ -836,7 +861,7 @@ impl Composer<'_, '_, '_> {
 
         // Layout the footnote entry's first part. The rest of it is laid out
         // in the following regions, once their space is known.
-        let MultiStep { frame: first, next } =
+        let MultiStep { frame: first, next, .. } =
             layout_footnote(self.engine, self.config, &elem, pod, None)?;
 
         // Find nested footnotes in this part of the entry.
@@ -872,7 +897,7 @@ impl Composer<'_, '_, '_> {
         // `regions.may_progress()` must still be checked separately for
         // migration, regardless of the presence of flow need.
         if first.is_empty() && next.is_some() {
-            if let Some(stop) = self.move_reference(regions, migration, cut) {
+            if let Some(stop) = self.move_reference(regions, migration, cut, None) {
                 return Err(stop);
             } else if regions.may_progress() || !flow_need.is_zero() {
                 self.footnote_queue.push(elem);
@@ -961,7 +986,7 @@ impl Composer<'_, '_, '_> {
         } else {
             self.engine.commit(sink);
         }
-        let MultiStep { frame, next } = step;
+        let MultiStep { frame, next, .. } = step;
 
         // Footnotes referenced in this part are laid out after it, in this
         // column if possible. They come before queued footnotes, which were
@@ -986,31 +1011,44 @@ impl Composer<'_, '_, '_> {
 
     /// Moves a footnote's reference on together with its entry, if possible:
     /// Its origin breaks before it or migrates. Returns the stop to do so.
+    ///
+    /// This is a rule rather than a `choice` if the entry doesn't fit below the
+    /// reference: Keeping them together takes precedence over preferences like
+    /// headings sticking to what follows them.
     fn move_reference<M: Copy>(
         &mut self,
         regions: &Regions,
         migration: Migration<M>,
         cut: Option<Cut>,
+        choice: Option<Choice>,
     ) -> Option<FootnoteStop<M>> {
+        if choice.is_some_and(|choice| self.revised(choice)) {
+            return None;
+        }
+
         if let Some(cut) = cut {
             // If the child already breaks before the reference in this column,
             // but it is there again, there's nothing we can do.
             if self.cuts.iter().any(|other| other.note == cut.note) {
                 return None;
             }
-            self.cuts.push(cut);
+            self.cuts.push(Cut { choice, ..cut });
             return Some(FootnoteStop::Relayout(ColumnScope));
         }
 
         let m = migration.into_inner().filter(|_| regions.may_progress())?;
+        self.outcome
+            .choices
+            .extend(choice.map(|choice| (self.column, choice)));
         Some(FootnoteStop::MigrateOrigin(m))
     }
 
     /// The highest of the requested breaks of a breakable child in the current
-    /// column, if any.
-    pub fn cut_of(&self, child: usize) -> Option<Cut> {
+    /// column, if any, and the choices that are made by taking it.
+    pub fn cut_of(&self, child: usize) -> Option<(Cut, Vec<Choice>)> {
         let cuts = self.cuts.iter().filter(|cut| cut.child == child);
-        cuts.min_by_key(|cut| cut.height).cloned()
+        let highest = cuts.clone().min_by_key(|cut| cut.height)?.clone();
+        Some((highest, cuts.filter_map(|cut| cut.choice).collect()))
     }
 
     /// Checks whether an insertion was already processed and doesn't need to be
@@ -1024,6 +1062,11 @@ impl Composer<'_, '_, '_> {
     /// The amount of width needed by insertions.
     pub fn insertion_width(&self) -> Abs {
         self.column_insertions.width.max(self.page_insertions.width)
+    }
+
+    /// Whether the alternative of a choice made in the current column is taken.
+    pub fn revised(&self, choice: Choice) -> bool {
+        self.revised.contains(&(self.column, choice))
     }
 }
 
