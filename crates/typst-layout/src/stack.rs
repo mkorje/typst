@@ -1,17 +1,17 @@
+use std::ops::ControlFlow;
+
 use typst_library::diag::{SourceResult, bail};
 use typst_library::engine::Engine;
 use typst_library::foundations::{Content, Packed, Resolve, StyleChain, StyledElem};
 use typst_library::introspection::{Locator, SplitLocator};
 use typst_library::layout::{
-    Abs, AlignElem, Axes, Axis, Dir, FixedAlignment, Fr, Fragment, Frame, HElem,
-    MultiState, MultiStep, Point, Regions, Size, Spacing, StackChild, StackElem, VElem,
+    Abs, AlignElem, Axes, Axis, Dir, FixedAlignment, Fr, Frame, HElem, MultiState,
+    MultiStep, Point, Regions, Size, Spacing, StackChild, StackElem, VElem,
 };
 use typst_syntax::Span;
 use typst_utils::{Get, Numeric};
 
-use crate::flow::layout_upfront;
-
-/// Layout the stack.
+/// Layout the stack, one region at a time.
 #[typst_macros::time(span = elem.span())]
 pub fn layout_stack(
     elem: &Packed<StackElem>,
@@ -21,20 +21,23 @@ pub fn layout_stack(
     regions: Regions,
     state: Option<&MultiState>,
 ) -> SourceResult<MultiStep> {
-    layout_upfront(regions, state, |regions| {
-        layout_stack_internal::<
-            fn(&mut Engine, StyleChain, Regions) -> SourceResult<Fragment>,
-        >(
-            elem.children.iter().map(From::from),
-            elem.span(),
-            elem.spacing.get(styles),
-            elem.dir.get(styles),
-            engine,
-            locator,
-            styles,
-            regions,
-        )
-    })
+    type Layouter = fn(
+        &mut Engine,
+        StyleChain,
+        Regions,
+        Option<&MultiState>,
+    ) -> SourceResult<MultiStep>;
+    layout_stack_internal::<Layouter>(
+        elem.children.iter().map(From::from),
+        elem.span(),
+        elem.spacing.get(styles),
+        elem.dir.get(styles),
+        engine,
+        locator,
+        styles,
+        regions,
+        state,
+    )
 }
 
 /// Similar to a [`StackChild`], but with an additional variant that allows
@@ -42,21 +45,41 @@ pub fn layout_stack(
 /// create other layouters, such as that of lists.
 pub enum StackLayoutChild<'a, F>
 where
-    F: Fn(&mut Engine, StyleChain, Regions) -> SourceResult<Fragment>,
+    F: Fn(
+        &mut Engine,
+        StyleChain,
+        Regions,
+        Option<&MultiState>,
+    ) -> SourceResult<MultiStep>,
 {
     /// A stack child with content or spacing.
     StackChild(&'a StackChild),
-    /// A child with a custom layouter, producing its own frames.
+    /// A child with a custom layouter, producing its own frames one region at a
+    /// time.
     CustomLayouter(F),
 }
 
 impl<'a, F> From<&'a StackChild> for StackLayoutChild<'a, F>
 where
-    F: Fn(&mut Engine, StyleChain, Regions) -> SourceResult<Fragment>,
+    F: Fn(
+        &mut Engine,
+        StyleChain,
+        Regions,
+        Option<&MultiState>,
+    ) -> SourceResult<MultiStep>,
 {
     fn from(value: &'a StackChild) -> Self {
         Self::StackChild(value)
     }
+}
+
+/// Where a stack continues after a region.
+#[derive(Hash)]
+struct StackState {
+    /// The index of the child to continue with.
+    child: usize,
+    /// Where the child continues, if it was already started.
+    inner: Option<MultiState>,
 }
 
 /// Layout multiple cells like a stack. Requires only the spacing to insert
@@ -71,6 +94,8 @@ where
 /// more deeply, such as for lists, which need a custom layout function that
 /// might borrow data from the environment for each list item (a stack child).
 /// Each child receives relevant layout data from the stack as well.
+///
+/// Like multi-region layouters, this lays out one region at a time.
 #[expect(clippy::too_many_arguments)]
 pub fn layout_stack_internal<'a, F>(
     children: impl IntoIterator<Item = StackLayoutChild<'a, F>>,
@@ -81,31 +106,44 @@ pub fn layout_stack_internal<'a, F>(
     locator: Locator,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment>
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep>
 where
-    F: Fn(&mut Engine, StyleChain, Regions) -> SourceResult<Fragment>,
+    F: Fn(
+        &mut Engine,
+        StyleChain,
+        Regions,
+        Option<&MultiState>,
+    ) -> SourceResult<MultiStep>,
 {
     let mut layouter = StackLayouter::new(span, dir, locator, styles, regions);
     let axis = layouter.dir.axis();
     let mut deferred = None;
 
-    for child in children {
-        match child {
+    let state = state.map(MultiState::get::<StackState>);
+    let start = state.map_or(0, |state| state.child);
+    let mut inner = state.and_then(|state| state.inner.as_ref());
+
+    for (i, child) in children.into_iter().enumerate() {
+        // Children that ended in previous regions still use up a locator.
+        if i < start {
+            if let StackLayoutChild::StackChild(StackChild::Block(block)) = child
+                && transparent_spacing(block, axis).is_none()
+            {
+                layouter.locator.next(&block.span());
+            }
+            continue;
+        }
+
+        let flow = match child {
             StackLayoutChild::StackChild(StackChild::Spacing(kind)) => {
                 layouter.layout_spacing(*kind);
                 deferred = None;
+                continue;
             }
             StackLayoutChild::StackChild(StackChild::Block(block)) => {
-                // Transparently handle `h`.
-                if let (Axis::X, Some(h)) = (axis, block.to_packed::<HElem>()) {
-                    layouter.layout_spacing(h.amount);
-                    deferred = None;
-                    continue;
-                }
-
-                // Transparently handle `v`.
-                if let (Axis::Y, Some(v)) = (axis, block.to_packed::<VElem>()) {
-                    layouter.layout_spacing(v.amount);
+                if let Some(amount) = transparent_spacing(block, axis) {
+                    layouter.layout_spacing(amount);
                     deferred = None;
                     continue;
                 }
@@ -114,24 +152,42 @@ where
                     layouter.layout_spacing(kind);
                 }
 
-                layouter.layout_block(engine, block, styles)?;
-                deferred = spacing;
+                layouter.layout_block(engine, block, styles, inner.take())?
             }
             StackLayoutChild::CustomLayouter(custom_layouter) => {
                 if let Some(kind) = deferred {
                     layouter.layout_spacing(kind);
                 }
 
-                layouter.layout_custom_layouter(engine, custom_layouter, styles)?;
-                deferred = spacing;
+                layouter.layout_custom_layouter(
+                    engine,
+                    custom_layouter,
+                    styles,
+                    inner.take(),
+                )?
             }
+        };
+
+        if let ControlFlow::Break(inner) = flow {
+            return layouter
+                .finish(Some(MultiState::new(StackState { child: i, inner })));
         }
+
+        deferred = spacing;
     }
 
-    layouter.finish()
+    layouter.finish(None)
 }
 
-/// Performs stack layout.
+/// Transparently handles `h` and `v` along the stack's axis.
+fn transparent_spacing(block: &Content, axis: Axis) -> Option<Spacing> {
+    match axis {
+        Axis::X => block.to_packed::<HElem>().map(|h| h.amount),
+        Axis::Y => block.to_packed::<VElem>().map(|v| v.amount),
+    }
+}
+
+/// Performs stack layout for one region.
 struct StackLayouter<'a> {
     /// The span to raise errors at during layout.
     span: Span,
@@ -156,8 +212,6 @@ struct StackLayouter<'a> {
     /// Already layouted items whose exact positions are not yet known due to
     /// fractional spacing.
     items: Vec<StackItem>,
-    /// Finished frames for previous regions.
-    finished: Vec<Frame>,
 }
 
 /// A prepared item in a stack layout.
@@ -197,7 +251,6 @@ impl<'a> StackLayouter<'a> {
             used: GenericSize::zero(),
             fr: Fr::zero(),
             items: vec![],
-            finished: vec![],
         }
     }
 
@@ -224,15 +277,18 @@ impl<'a> StackLayouter<'a> {
         }
     }
 
-    /// Layout an arbitrary block.
+    /// Layout an arbitrary block, continuing from the given state. If it
+    /// continues in the next region, breaks with where it does, which is `None`
+    /// if it wasn't started yet.
     fn layout_block(
         &mut self,
         engine: &mut Engine,
         block: &Content,
         styles: StyleChain,
-    ) -> SourceResult<()> {
-        if self.regions.is_full() {
-            self.finish_region()?;
+        state: Option<&MultiState>,
+    ) -> SourceResult<ControlFlow<Option<MultiState>>> {
+        if state.is_none() && self.regions.is_full() {
+            return Ok(ControlFlow::Break(None));
         }
 
         // Block-axis alignment of the `AlignElem` is respected by stacks.
@@ -245,69 +301,74 @@ impl<'a> StackLayouter<'a> {
         }
         .resolve(styles);
 
-        let fragment = crate::layout_fragment(
+        let step = crate::layout_fragment_step(
             engine,
             block,
             self.locator.next(&block.span()),
             styles,
             self.regions,
+            state,
         )?;
 
-        self.layout_fragment(align, fragment)
+        Ok(self.layout_step(align, step))
     }
 
-    /// Layout a child with a custom layouter procedure.
+    /// Layout a child with a custom layouter procedure. See
+    /// [`Self::layout_block`].
     fn layout_custom_layouter(
         &mut self,
         engine: &mut Engine,
-        layouter: impl Fn(&mut Engine, StyleChain, Regions) -> SourceResult<Fragment>,
+        layouter: impl Fn(
+            &mut Engine,
+            StyleChain,
+            Regions,
+            Option<&MultiState>,
+        ) -> SourceResult<MultiStep>,
         styles: StyleChain,
-    ) -> SourceResult<()> {
-        if self.regions.is_full() {
-            self.finish_region()?;
+        state: Option<&MultiState>,
+    ) -> SourceResult<ControlFlow<Option<MultiState>>> {
+        if state.is_none() && self.regions.is_full() {
+            return Ok(ControlFlow::Break(None));
         }
 
         let align = styles.get(AlignElem::alignment).resolve(styles);
 
-        let fragment = layouter(engine, styles, self.regions)?;
+        let step = layouter(engine, styles, self.regions, state)?;
 
-        self.layout_fragment(align, fragment)
+        Ok(self.layout_step(align, step))
     }
 
     /// Store laid out content, coming from either a block or a custom layouter.
-    fn layout_fragment(
+    fn layout_step(
         &mut self,
         align: Axes<FixedAlignment>,
-        fragment: Fragment,
-    ) -> SourceResult<()> {
-        let len = fragment.len();
-        for (i, frame) in fragment.into_iter().enumerate() {
-            // Grow our size, shrink the region and save the frame for later.
-            let specific_size = frame.size();
-            if self.dir.axis() == Axis::Y {
-                self.regions.size.y -= specific_size.y;
-            }
-
-            let generic_size = match self.axis {
-                Axis::X => GenericSize::new(specific_size.y, specific_size.x),
-                Axis::Y => GenericSize::new(specific_size.x, specific_size.y),
-            };
-
-            self.used.main += generic_size.main;
-            self.used.cross.set_max(generic_size.cross);
-
-            self.items.push(StackItem::Frame(frame, align));
-
-            if i + 1 < len {
-                self.finish_region()?;
-            }
+        step: MultiStep,
+    ) -> ControlFlow<Option<MultiState>> {
+        // Grow our size, shrink the region and save the frame for later.
+        let specific_size = step.frame.size();
+        if self.dir.axis() == Axis::Y {
+            self.regions.size.y -= specific_size.y;
         }
 
-        Ok(())
+        let generic_size = match self.axis {
+            Axis::X => GenericSize::new(specific_size.y, specific_size.x),
+            Axis::Y => GenericSize::new(specific_size.x, specific_size.y),
+        };
+
+        self.used.main += generic_size.main;
+        self.used.cross.set_max(generic_size.cross);
+
+        self.items.push(StackItem::Frame(step.frame, align));
+
+        match step.next {
+            Some(next) => ControlFlow::Break(Some(next)),
+            None => ControlFlow::Continue(()),
+        }
     }
 
-    /// Advance to the next region.
-    fn finish_region(&mut self) -> SourceResult<()> {
+    /// Finish the region and return its frame alongside where the stack
+    /// continues.
+    fn finish(mut self, next: Option<MultiState>) -> SourceResult<MultiStep> {
         // Determine the size of the stack in this region depending on whether
         // the region expands.
         let mut size = self
@@ -366,20 +427,7 @@ impl<'a> StackLayouter<'a> {
             }
         }
 
-        // Advance to the next region.
-        self.regions.next();
-        self.initial = self.regions.size;
-        self.used = GenericSize::zero();
-        self.fr = Fr::zero();
-        self.finished.push(output);
-
-        Ok(())
-    }
-
-    /// Finish layouting and return the resulting frames.
-    fn finish(mut self) -> SourceResult<Fragment> {
-        self.finish_region()?;
-        Ok(Fragment::frames(self.finished))
+        Ok(MultiStep { frame: output, next })
     }
 }
 

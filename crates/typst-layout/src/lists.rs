@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use comemo::Track;
 use smallvec::smallvec;
 use typst_library::diag::{SourceResult, Trace, Tracepoint};
@@ -5,19 +7,19 @@ use typst_library::engine::Engine;
 use typst_library::foundations::{Content, Context, Depth, Packed, Resolve, StyleChain};
 use typst_library::introspection::Locator;
 use typst_library::layout::{
-    Abs, Axes, Dir, Fragment, Frame, FrameItem, Length, MultiState, MultiStep, Point,
-    Region, Regions, Size,
+    Abs, Axes, Dir, Frame, FrameItem, Length, MultiState, MultiStep, Point, Region,
+    Regions, Size,
 };
 use typst_library::model::{
     EnumElem, ListElem, Numbering, ParElem, ParbreakElem, PdfMarkerTag,
 };
 use typst_library::text::TextElem;
 use typst_syntax::Span;
+use typst_utils::LazyHash;
 
-use crate::flow::layout_upfront;
 use crate::stack::{StackLayoutChild, layout_stack_internal};
 
-/// Layout the list.
+/// Layout the list, one region at a time.
 #[typst_macros::time(span = elem.span())]
 pub fn layout_list(
     elem: &Packed<ListElem>,
@@ -27,6 +29,10 @@ pub fn layout_list(
     regions: Regions,
     state: Option<&MultiState>,
 ) -> SourceResult<MultiStep> {
+    if let Some(state) = state {
+        return layout_remaining_items(state.get(), engine, locator, styles, regions);
+    }
+
     let indent = elem.indent.get(styles);
     let body_indent = elem.body_indent.get(styles);
     let tight = elem.tight.get(styles);
@@ -75,12 +81,10 @@ pub fn layout_list(
         styles,
     );
 
-    layout_upfront(regions, state, |regions| {
-        layout_items(layouter, items, engine, locator, styles, regions)
-    })
+    layout_items(layouter, items, engine, locator, styles, regions)
 }
 
-/// Layout the enumeration.
+/// Layout the enumeration, one region at a time.
 #[typst_macros::time(span = elem.span())]
 pub fn layout_enum(
     elem: &Packed<EnumElem>,
@@ -90,6 +94,10 @@ pub fn layout_enum(
     regions: Regions,
     state: Option<&MultiState>,
 ) -> SourceResult<MultiStep> {
+    if let Some(state) = state {
+        return layout_remaining_items(state.get(), engine, locator, styles, regions);
+    }
+
     let numbering = elem.numbering.get_ref(styles);
     let reversed = elem.reversed.get(styles);
     let indent = elem.indent.get(styles);
@@ -173,12 +181,11 @@ pub fn layout_enum(
         styles,
     );
 
-    layout_upfront(regions, state, |regions| {
-        layout_items(layouter, items, engine, locator, styles, regions)
-    })
+    layout_items(layouter, items, engine, locator, styles, regions)
 }
 
 /// Structure with the content for each list item.
+#[derive(Hash)]
 struct ItemContent {
     /// The item marker.
     marker: Content,
@@ -187,6 +194,7 @@ struct ItemContent {
 }
 
 /// Layout data shared across all list items.
+#[derive(Hash)]
 struct ListLayouter {
     /// Gutter spacing between items.
     gutter: Length,
@@ -240,6 +248,24 @@ impl ListLayouter {
     }
 }
 
+/// Where a list continues after a region.
+#[derive(Hash)]
+struct ListState {
+    /// The prepared list.
+    list: Arc<LazyHash<PreparedList>>,
+    /// Where the stack of items continues.
+    stack: Option<MultiState>,
+}
+
+/// A list whose markers (and bodies, if necessary) were measured.
+#[derive(Hash)]
+struct PreparedList {
+    layouter: ListLayouter,
+    items: Vec<ItemContent>,
+    /// The local hashes of the locators for each item's marker and body.
+    locators: Vec<(u128, u128)>,
+}
+
 /// Layout list items.
 ///
 /// This is done in 4 steps:
@@ -260,16 +286,16 @@ fn layout_items(
     locator: Locator,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment> {
+) -> SourceResult<MultiStep> {
     // Store locators used during measuring to ensure the same locators will be
     // used later when laying out. This is needed to make introspection work
     // properly.
-    let mut locator = locator.split();
+    let mut split = locator.relayout().split();
     let locators: Vec<_> = items
         .iter()
         .map(|item| {
-            let marker_locator = locator.next(&item.marker.span());
-            let body_locator = locator.next(&item.body.span());
+            let marker_locator = split.next(&item.marker.span());
+            let body_locator = split.next(&item.body.span());
             (marker_locator, body_locator)
         })
         .collect();
@@ -282,35 +308,55 @@ fn layout_items(
             Some(measure_bodies(&layouter, &items, &locators, engine, styles, regions)?);
     }
 
-    let cells =
-        items
-            .iter()
-            .zip(&locators)
-            .map(|(item, (marker_locator, body_locator))| {
-                StackLayoutChild::CustomLayouter(|engine, styles, regions| {
-                    layout_item(
-                        item,
-                        &layouter,
-                        engine,
-                        marker_locator,
-                        body_locator,
-                        styles,
-                        regions,
-                    )
-                })
-            });
+    let locators = locators.iter().map(|(m, b)| (m.local(), b.local())).collect();
+    let list = Arc::new(LazyHash::new(PreparedList { layouter, items, locators }));
+    let state = ListState { list, stack: None };
+    layout_remaining_items(&state, engine, locator, styles, regions)
+}
 
-    layout_stack_internal(
+/// Layout the list items that weren't laid out in previous regions.
+fn layout_remaining_items(
+    state: &ListState,
+    engine: &mut Engine,
+    locator: Locator,
+    styles: StyleChain,
+    regions: Regions,
+) -> SourceResult<MultiStep> {
+    let PreparedList { layouter, items, locators } = &**state.list;
+    let cells = items.iter().zip(locators).map(|(item, &(marker, body))| {
+        let marker_locator = locator.with_local(marker);
+        let body_locator = locator.with_local(body);
+        StackLayoutChild::CustomLayouter(move |engine, styles, regions, state| {
+            layout_item(
+                item,
+                layouter,
+                engine,
+                &marker_locator,
+                &body_locator,
+                styles,
+                regions,
+                state,
+            )
+        })
+    });
+
+    let mut step = layout_stack_internal(
         cells,
         layouter.span,
         Some(layouter.gutter.into()),
         Dir::TTB,
         engine,
         // This locator should not be used by cells.
-        locator.next(&()),
+        locator.relayout().split().next(&()),
         styles,
         regions,
-    )
+        state.stack.as_ref(),
+    )?;
+
+    step.next = step.next.map(|stack| {
+        MultiState::new(ListState { list: state.list.clone(), stack: Some(stack) })
+    });
+    Ok(step)
 }
 
 /// Measure marker.
@@ -379,8 +425,10 @@ fn measure_bodies(
     Ok(measured_body_width.min(available_width - list.marker_width))
 }
 
-/// Layout the item, with support for vertical marker alignment.
+/// Layout the item, one region at a time, with support for vertical marker
+/// alignment.
 #[typst_macros::time(span = item.body.span())]
+#[expect(clippy::too_many_arguments)]
 fn layout_item(
     item: &ItemContent,
     list: &ListLayouter,
@@ -389,9 +437,21 @@ fn layout_item(
     body_locator: &Locator,
     styles: StyleChain,
     regions: Regions,
-) -> SourceResult<Fragment> {
+    state: Option<&MultiState>,
+) -> SourceResult<MultiStep> {
     let mut layouter =
         ItemLayouter::new(item, list, marker_locator, body_locator, styles, regions);
+
+    if let Some(state) = state.map(MultiState::get::<ItemState>) {
+        layouter.body_offset = state.body_offset;
+        layouter.marker_offset = state.marker_offset;
+        let body = layouter.layout_body_step(
+            layouter.body_regions,
+            engine,
+            Some(&state.body),
+        )?;
+        return Ok(layouter.finish(state.marker.clone(), body));
+    }
 
     let mut marker = layouter.layout_marker(
         Region::new(
@@ -406,10 +466,23 @@ fn layout_item(
     if layouter.list.baseline_align {
         layouter.baseline_align(&marker, &mut body, engine)?;
     } else {
-        layouter.vertical_align(&mut marker, &body, engine)?;
+        layouter.vertical_align(&mut marker, engine)?;
     }
 
-    layouter.finish(marker, body)
+    Ok(layouter.finish(Some(marker), body))
+}
+
+/// Where a list item continues after a region.
+#[derive(Hash)]
+struct ItemState {
+    /// The marker, if it wasn't placed yet.
+    marker: Option<Frame>,
+    /// See [`ItemLayouter::body_offset`].
+    body_offset: Point,
+    /// See [`ItemLayouter::marker_offset`].
+    marker_offset: Point,
+    /// Where the body continues.
+    body: MultiState,
 }
 
 /// Layout data for a specific item.
@@ -430,7 +503,9 @@ struct ItemLayouter<'a> {
     /// Stylechain at this item's location.
     styles: StyleChain<'a>,
     /// The first body's non-empty frame.
-    first_frame: usize,
+    first_frame: Frame,
+    /// Whether the first non-empty frame is in the next region.
+    skip_first: bool,
     /// The item's regions, but adapted for the body's expected width.
     body_regions: Regions<'a>,
     /// Total body indent from the left of the region, as well as its offset
@@ -472,7 +547,8 @@ impl<'a> ItemLayouter<'a> {
             marker_locator,
             body_locator,
             styles,
-            first_frame: 0,
+            first_frame: Frame::soft(Size::zero()),
+            skip_first: false,
             body_regions,
             body_offset: Point::with_x(total_body_indent),
             marker_offset: Point::with_x(list.indent),
@@ -490,28 +566,53 @@ impl<'a> ItemLayouter<'a> {
         )
     }
 
-    /// Layout the list body with the given region data.
+    /// Layout the start of the list body with the given region data.
     fn layout_body(
         &mut self,
         regions: Regions,
         engine: &mut Engine,
-    ) -> SourceResult<Fragment> {
-        let fragment = crate::layout_fragment(
+    ) -> SourceResult<MultiStep> {
+        let step = self.layout_body_step(regions, engine, None)?;
+
+        // Update the first non-empty frame (ignoring a frame with only tags due
+        // to a forced region break). If the first frame is virtually empty, look
+        // at the next ones.
+        self.first_frame = step.frame.clone();
+        self.skip_first = false;
+        if is_empty_frame(&step.frame) {
+            let rest = crate::flow::peek_remaining(
+                engine,
+                regions,
+                step.next.clone(),
+                |engine, regions, state| {
+                    self.layout_body_step(regions, engine, Some(state))
+                },
+                |frame| !is_empty_frame(frame),
+            )?;
+            if rest.last().is_some_and(|frame| !is_empty_frame(frame)) {
+                self.first_frame = rest[0].clone();
+                self.skip_first = true;
+            }
+        }
+
+        Ok(step)
+    }
+
+    /// Layout one region of the list body.
+    fn layout_body_step(
+        &self,
+        regions: Regions,
+        engine: &mut Engine,
+        state: Option<&MultiState>,
+    ) -> SourceResult<MultiStep> {
+        crate::layout_fragment_step(
             engine,
             &self.item.body,
             self.body_locator.relayout(),
             self.styles,
             regions,
-        )?;
-
-        // Update the first non-empty frame (ignoring a frame with only tags due
-        // to a forced region break). If the first frame is not virtually empty,
-        // then keep the default of 0.
-        if should_skip_first_frame(&fragment) {
-            self.first_frame = 1;
-        }
-
-        Ok(fragment)
+            state,
+        )
     }
 
     /// Ensure baselines are aligned by either increasing the marker's offset,
@@ -521,18 +622,15 @@ impl<'a> ItemLayouter<'a> {
     fn baseline_align(
         &mut self,
         marker: &Frame,
-        body_fragment: &mut Fragment,
+        body: &mut MultiStep,
         engine: &mut Engine,
     ) -> SourceResult<()> {
         // Difference between marker and body baselines, for alignment. A
         // positive 'diff' means that the marker is above and must move down,
         // whereas a negative 'diff' means that the marker is below, so the body
         // must be moved down instead.
-        let diff = if marker.has_baseline()
-            && let Some(first) = body_fragment.as_slice().get(self.first_frame)
-            && first.has_baseline()
-        {
-            first.baseline() - marker.baseline()
+        let diff = if marker.has_baseline() && self.first_frame.has_baseline() {
+            self.first_frame.baseline() - marker.baseline()
         } else {
             // One of the frames has no natural baseline, so baseline alignment
             // is disabled.
@@ -556,7 +654,7 @@ impl<'a> ItemLayouter<'a> {
             // iterations.
             let mut regions = self.body_regions;
             regions.size.y += diff;
-            *body_fragment = self.layout_body(regions, engine)?;
+            *body = self.layout_body(regions, engine)?;
 
             self.body_offset.y = -diff;
         }
@@ -570,17 +668,11 @@ impl<'a> ItemLayouter<'a> {
     fn vertical_align(
         &mut self,
         marker: &mut Frame,
-        body: &Fragment,
         engine: &mut Engine,
     ) -> SourceResult<()> {
-        // 'Measuring' the height of an 'auto row'.
-        let height = if let Some(body_first) = body.as_slice().get(self.first_frame) {
-            // Don't align if the body is too short.
-            body_first.height().max(marker.height())
-        } else {
-            // Body appears to be fully empty, so the marker should not align.
-            marker.height()
-        };
+        // 'Measuring' the height of an 'auto row'. Don't align if the body is too
+        // short.
+        let height = self.first_frame.height().max(marker.height());
 
         let region =
             Region::new(Axes::new(self.list.marker_width, height), Axes::splat(true));
@@ -589,65 +681,62 @@ impl<'a> ItemLayouter<'a> {
         Ok(())
     }
 
-    /// Finish list item layout by indenting the body's frames and add the
-    /// marker to the first non-empty frame.
-    fn finish(&self, marker: Frame, body_fragment: Fragment) -> SourceResult<Fragment> {
-        // Collect the item's frames. Here, we add the marker to the first
-        // non-empty frame, and additionally indent the whole body so it appears
-        // after the marker.
-        let mut frames = vec![];
-        for (i, body_frame) in body_fragment.into_iter().enumerate() {
-            let width = self.body_offset.x + body_frame.width();
+    /// Finish list item layout for the region by indenting the body's frame and
+    /// add the marker if it is the first non-empty frame.
+    fn finish(&self, marker: Option<Frame>, body: MultiStep) -> MultiStep {
+        let body_frame = body.frame;
+        let (marker, next_marker) =
+            if self.skip_first { (None, marker) } else { (marker, None) };
 
-            let mut height = body_frame.height() + self.body_offset.y;
-            if i == self.first_frame {
-                // Also consider the marker height, but only for the frame into
-                // which it will be placed.
-                height.set_max(marker.height() + self.marker_offset.y);
-            }
+        let width = self.body_offset.x + body_frame.width();
 
-            let mut frame = Frame::soft(Size::new(width, height));
-
-            let mut body_pos = self.body_offset;
-            if self.list.is_rtl {
-                // In RTL, items expand to the left, thus the position must
-                // additionally be offset by the full width. However, since the
-                // body is always at the end, it will expand to the right in
-                // LTR, and therefore to the left in RTL. That is, its leftmost
-                // corner must be at the left of the frame, since it now expands
-                // to the left.
-                //
-                // Or, mathematically:
-                // body_pos.x = width - (body_frame.width() + body_pos.x)
-                //            = self.body_offset.x + body_frame.width() -
-                //                  - (body_frame.width() + self.body_offset.x)
-                //            = 0.
-                body_pos.x = Abs::zero();
-            }
-
-            // Only place the marker on the first non-empty frame.
-            if i == self.first_frame {
-                let mut marker_pos = self.marker_offset;
-                if self.list.is_rtl {
-                    marker_pos.x = width - (self.list.marker_width + marker_pos.x);
-                }
-                frame.push_frame(marker_pos, marker.clone());
-            }
-
-            frame.push_frame(body_pos, body_frame);
-            frames.push(frame);
+        let mut height = body_frame.height() + self.body_offset.y;
+        if let Some(marker) = &marker {
+            // Also consider the marker height, but only for the frame into
+            // which it will be placed.
+            height.set_max(marker.height() + self.marker_offset.y);
         }
 
-        Ok(Fragment::frames(frames))
-    }
-}
+        let mut frame = Frame::soft(Size::new(width, height));
 
-/// Check whether the first frame is essentially empty (only contains tags).
-/// This usually indicates a forced region break, which we should ignore.
-fn should_skip_first_frame(fragment: &Fragment) -> bool {
-    fragment.len() > 1
-        && is_empty_frame(&fragment.as_slice()[0])
-        && fragment.iter().skip(1).any(|f| !is_empty_frame(f))
+        let mut body_pos = self.body_offset;
+        if self.list.is_rtl {
+            // In RTL, items expand to the left, thus the position must
+            // additionally be offset by the full width. However, since the
+            // body is always at the end, it will expand to the right in
+            // LTR, and therefore to the left in RTL. That is, its leftmost
+            // corner must be at the left of the frame, since it now expands
+            // to the left.
+            //
+            // Or, mathematically:
+            // body_pos.x = width - (body_frame.width() + body_pos.x)
+            //            = self.body_offset.x + body_frame.width() -
+            //                  - (body_frame.width() + self.body_offset.x)
+            //            = 0.
+            body_pos.x = Abs::zero();
+        }
+
+        // Only place the marker on the first non-empty frame.
+        if let Some(marker) = marker {
+            let mut marker_pos = self.marker_offset;
+            if self.list.is_rtl {
+                marker_pos.x = width - (self.list.marker_width + marker_pos.x);
+            }
+            frame.push_frame(marker_pos, marker);
+        }
+
+        frame.push_frame(body_pos, body_frame);
+
+        let next = body.next.map(|body| {
+            MultiState::new(ItemState {
+                marker: next_marker,
+                body_offset: self.body_offset,
+                marker_offset: self.marker_offset,
+                body,
+            })
+        });
+        MultiStep { frame, next }
+    }
 }
 
 /// Check if a frame is empty (taken from grid layouting).
